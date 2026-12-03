@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from time import perf_counter
 import traceback
 
 from track_h_qwen.contracts import (
@@ -30,8 +31,12 @@ from track_h_qwen.contracts import (
     verify_artifact,
     write_json,
 )
-from track_h_qwen.native import admission_comparison, load_pipeline, native_request, resident_placement, select_gpu
-from track_h_qwen.schedule import CALIBRATION_BUDGETS, MEASUREMENT_ARMS, calibration_jobs, heldout_jobs
+from track_h_qwen.native import (
+    admission_comparison, load_pipeline, native_request, prepared_input, resident_placement, select_gpu,
+)
+from track_h_qwen.schedule import (
+    CALIBRATION_BUDGETS, MEASUREMENT_ARMS, calibration_jobs, heldout_jobs, host_pipeline,
+)
 
 
 def utc_now():
@@ -64,9 +69,9 @@ class Run:
 
     def request(self, torch, pipeline, case, arm, *, mode, budget=None, trace=None, producer=None,
                 graph=False, admission=False, cache=None, session_index=None, prompt=None, repetition=None,
-                warmup_full_steps=None):
+                warmup_full_steps=None, prepared_image=None, deferred_index=None):
         rows = self.receipt["requests"]
-        index = len(rows)
+        index = len(rows) if deferred_index is None else deferred_index
         relative = Path("requests") / f"{index:04d}_{case['case_id']}_{arm}"
         directory = self.output / relative
         directory.mkdir(parents=True, exist_ok=False)
@@ -114,27 +119,35 @@ class Run:
             torch, pipeline, case, mode=mode, budget=budget, graph=graph, trace=trace, cache=cache,
             session=session, prompt=prompt, admission=admission, identity=identity,
             source_hashes=self.receipt["source_sha256"], warmup_full_steps=warmup_full_steps,
+            prepared_image=prepared_image,
         )
-        if executed is None:
-            write_json(directory / "actions.json", {
-                "identity": identity,
-                "steps": [{"step": step, "action": "full"} for step in range(PROTOCOL["steps"])],
-            })
-        else:
-            executed.save(directory / "actions.json")
-        image.save(directory / "output.png", format="PNG")
-        manifest = {
-            "status": "PASS", **details, **measured,
-            "output_path": (relative / "output.png").as_posix(),
-            "output_sha256": sha_file(directory / "output.png"),
-            "action_trace_path": (relative / "actions.json").as_posix(),
-            "action_trace_sha256": sha_file(directory / "actions.json"),
-        }
-        write_json(directory / "manifest.json", manifest)
-        row = {
-            **manifest, "manifest_path": (relative / "manifest.json").as_posix(),
-            "manifest_sha256": sha_file(directory / "manifest.json"),
-        }
+        def persist():
+            if executed is None:
+                write_json(directory / "actions.json", {
+                    "identity": identity,
+                    "steps": [{"step": step, "action": "full"} for step in range(PROTOCOL["steps"])],
+                })
+            else:
+                executed.save(directory / "actions.json")
+            with image:
+                image.save(directory / "output.png", format="PNG")
+            manifest = {
+                "status": "PASS", **details, **measured,
+                "output_path": (relative / "output.png").as_posix(),
+                "output_sha256": sha_file(directory / "output.png"),
+                "action_trace_path": (relative / "actions.json").as_posix(),
+                "action_trace_sha256": sha_file(directory / "actions.json"),
+            }
+            write_json(directory / "manifest.json", manifest)
+            return {
+                **manifest, "manifest_path": (relative / "manifest.json").as_posix(),
+                "manifest_sha256": sha_file(directory / "manifest.json"),
+            }
+
+        if deferred_index is not None:
+            self.receipt.pop("active_request")
+            return persist, executed, states
+        row = persist()
         rows.append(row)
         self.receipt.pop("active_request")
         print(f"H1 {index:04d} {arm} {case['case_id']} {row['request_wall_seconds']:.3f}s", flush=True)
@@ -218,12 +231,26 @@ class Run:
 
     def session(self, torch, pipeline, cases, prompts):
         cache = SessionCache()
+        pipeline_cache = SessionCache()
         checks = []
+        streams = []
         for index, case in enumerate(cases):
+            start = perf_counter()
             refs = self.session_arm(torch, pipeline, case, prompts, None)
+            uncached_stream = perf_counter() - start
+            start = perf_counter()
             candidates = self.session_arm(torch, pipeline, case, prompts, cache)
-            for step, (ref, candidate) in enumerate(zip(refs, candidates, strict=True)):
+            cached_stream = perf_counter() - start
+            start = perf_counter()
+            pipelined = self.session_arm(torch, pipeline, case, prompts, pipeline_cache, overlapped=True)
+            pipelined_stream = perf_counter() - start
+            streams.append(dict(
+                source_pixel_sha256=case["source_pixel_sha256"], uncached_wall_s=uncached_stream,
+                cached_wall_s=cached_stream, cached_host_pipeline_wall_s=pipelined_stream,
+            ))
+            for step, (ref, candidate, staged) in enumerate(zip(refs, candidates, pipelined, strict=True)):
                 validate_session_pair(ref, candidate, expect_hit=step > 0)
+                validate_session_pair(ref, staged, expect_hit=step > 0)
                 checks.append({
                     "source_pixel_sha256": case["source_pixel_sha256"],
                     "instruction_index": step,
@@ -244,6 +271,9 @@ class Run:
                     "uncached_manifest_sha256": ref["manifest_sha256"],
                     "cached_manifest": candidate["manifest_path"],
                     "cached_manifest_sha256": candidate["manifest_sha256"],
+                    "host_pipeline_wall_s": staged["request_wall_seconds"],
+                    "host_pipeline_manifest": staged["manifest_path"],
+                    "host_pipeline_manifest_sha256": staged["manifest_sha256"],
                     "sequence": index,
                     "exact_conditioning_and_png": True,
                 })
@@ -259,11 +289,30 @@ class Run:
             "reference_vae_cache_hits": sum(row["vae_hit_count"] for row in checks),
             "total_uncached_wall_s": sum(row["uncached_wall_s"] for row in checks),
             "total_cached_wall_s": sum(row["cached_wall_s"] for row in checks),
+            "stream_wall_s_by_source": streams,
+            "host_pipeline_stream_speedup": sum(row["cached_wall_s"] for row in streams)
+                / sum(row["cached_host_pipeline_wall_s"] for row in streams),
             "vision_tower_seconds_saved": sum(row["vision_tower_seconds_saved"] for row in checks),
             "reference_vae_seconds_saved": sum(row["reference_vae_seconds_saved"] for row in checks),
         }
 
-    def session_arm(self, torch, pipeline, case, prompts, cache):
+    def session_arm(self, torch, pipeline, case, prompts, cache, *, overlapped=False):
+        if overlapped:
+            first_index = len(self.receipt["requests"])
+
+            def denoise(item, prepared):
+                step, prompt = item
+                pending, _, _ = self.request(
+                    torch, pipeline, case, f"l3_host_pipeline_{step}", mode="dense", cache=cache,
+                    session_index=step, prompt=prompt, repetition=0, prepared_image=prepared,
+                    deferred_index=first_index + step,
+                )
+                return pending
+
+            rows = host_pipeline(list(enumerate(prompts)), lambda _: prepared_input(case), denoise,
+                                 lambda pending: pending())
+            self.receipt["requests"].extend(rows)
+            return rows
         name = "l3_cached" if cache is not None else "l3_uncached"
         rows = []
         for step, prompt in enumerate(prompts):
@@ -331,7 +380,7 @@ class Run:
             self.session(torch, pipeline, cases["session"], prompts)
             expected = [
                 (case["case_id"], f"l3_{variant}_{step}", 0)
-                for case in cases["session"] for variant in ("uncached", "cached") for step in range(4)
+                for case in cases["session"] for variant in ("uncached", "cached", "host_pipeline") for step in range(4)
             ]
             self.validate_requests(self.receipt["requests"][start:], expected)
             parity = self.receipt["session_parity"]

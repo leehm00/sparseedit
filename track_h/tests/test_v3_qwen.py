@@ -50,3 +50,34 @@ def test_qwen_cadence_retains_warmup_and_refresh_schedule():
     assert cfg.dense_steps == {*range(8), 23}
     with pytest.raises(ValueError, match="warmup"):
         QwenSparseEditConfig(warmup_full_steps=(0, 4, 6))
+
+
+def test_host_pipeline_overlaps_lookahead_and_png_with_serial_requests():
+    from threading import Event
+
+    from track_h_qwen.schedule import host_pipeline
+
+    lookahead = Event()
+    first_png = Event()
+    denoiser_order = []
+
+    def prepare(item):
+        if item == 1:
+            lookahead.set()
+        return item + 10
+
+    def denoise(item, prepared):
+        denoiser_order.append(item)
+        if item == 0:
+            assert lookahead.wait(timeout=5)
+        if item == 1:
+            assert first_png.wait(timeout=5)
+        return item, prepared
+
+    def persist(result):
+        if result[0] == 0:
+            first_png.set()
+        return result[1] + 90
+
+    assert host_pipeline([0, 1, 2], prepare, denoise, persist) == [100, 101, 102]
+    assert denoiser_order == [0, 1, 2]

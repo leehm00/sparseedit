@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Calibration and two-repetition fixed-trajectory H1 schedules."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 CALIBRATION_BUDGETS = (20, 10, 35)
@@ -72,3 +73,29 @@ def heldout_jobs(cases):
                          for arm, mode, graph in MEASUREMENT_ARMS)
         repeats.extend(cells if repetition == 0 else reversed(cells))
     return producers + repeats
+
+
+
+def host_pipeline(requests, prepare, denoise, persist):
+    """Process one request at a time with bounded host lookahead and PNG writing."""
+    if not requests:
+        return []
+    iterator = iter(requests)
+    item = next(iterator)
+    results = []
+    writing = None
+    with ThreadPoolExecutor(max_workers=1) as loader, ThreadPoolExecutor(max_workers=1) as writer:
+        prepared = loader.submit(prepare, item)
+        for following in iterator:
+            inputs = prepared.result()
+            prepared = loader.submit(prepare, following)
+            output = denoise(item, inputs)
+            if writing is not None:
+                results.append(writing.result())
+            writing = writer.submit(persist, output)
+            item = following
+        output = denoise(item, prepared.result())
+        if writing is not None:
+            results.append(writing.result())
+        results.append(writer.submit(persist, output).result())
+    return results

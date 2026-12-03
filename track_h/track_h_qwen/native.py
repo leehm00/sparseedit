@@ -184,15 +184,20 @@ def request_kwargs(torch, case, image, prompt):
     }
 
 
-def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, trace=None,
-                   cache=None, session=False, prompt=None, admission=False, identity=None, source_hashes=None,
-                   warmup_full_steps=None):
+def prepared_input(case):
     from PIL import Image
 
     raw = case["input_path"].read_bytes()
     require(hashlib.sha256(raw).hexdigest() == case["input_sha256"], "Qwen request input bytes changed")
     with Image.open(BytesIO(raw)) as opened:
-        image = opened.convert("RGB")
+        return case["input_sha256"], opened.convert("RGB")
+
+
+def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, trace=None,
+                   cache=None, session=False, prompt=None, admission=False, identity=None, source_hashes=None,
+                   warmup_full_steps=None, prepared_image=None):
+    digest, image = prepared_input(case) if prepared_image is None else prepared_image
+    require(digest == case["input_sha256"], "Qwen prepared input belongs to a different source")
     kwargs = request_kwargs(torch, case, image, prompt)
     observations = {"vision": [], "vae": []}
     conditioning = {}
@@ -282,6 +287,7 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
     executed_trace = None
     states = None
     with ExitStack() as stack:
+        stack.enter_context(image)
         stack.enter_context(torch.no_grad())
         stack.enter_context(patch(pipeline, "encode_prompt", prompt_wrap))
         stack.enter_context(patch(pipeline, "_encode_vae_image", vae_wrap))

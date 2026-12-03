@@ -570,6 +570,8 @@ def _run(config_path, output):
     rows = []
     standalone = []
     tradeoff_rows = []
+    tradeoff_failures = []
+    tradeoff_points = []
     observations = output / "latency_observations.jsonl"
     with observations.open("x", encoding="utf-8") as stream:
         for point in points:
@@ -585,13 +587,21 @@ def _run(config_path, output):
                         stream.write(json.dumps(obs, sort_keys=True, allow_nan=False) + "\n")
                 stream.flush()
             if include_int8:
+                tradeoff_points.append((point, root, traces))
+    if include_int8:
+        for point, root, traces in tradeoff_points:
+            try:
                 for row in _run_arm(flux_assets, point, root, "segmented_int8", traces, model, gpu_uuid):
                     row["manifest"] = f"{point.directory}/{row.pop('point_manifest')}"
                     tradeoff_rows.append(row)
                 standalone.extend(_standalone_capacity(flux_assets, point, root, traces, model, gpu_uuid))
-    if include_int8:
+            except flux.GPUIsolationError as error:
+                tradeoff_failures.append({"point": point.directory, **_reason(error)})
+                break
+            except Exception as error:
+                tradeoff_failures.append({"point": point.directory, **_reason(error)})
         flux.write_json(output / "int8_tradeoff.json", {
-            "requests": tradeoff_rows, "standalone_capacity": standalone,
+            "requests": tradeoff_rows, "standalone_capacity": standalone, "failures": tradeoff_failures,
             "summary": paired_summary(rows + tradeoff_rows)["capacity"],
         })
     if standalone:
