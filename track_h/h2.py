@@ -19,7 +19,22 @@ from h2_runtime import flux_native as flux
 from h4 import capture_features
 
 ARMS = flux.ARMS
+SEMI_ARM = "semi_warmup_joint_cfg"
 SIDES = (768, 1024, 1536)
+
+
+def main_table_arms(config):
+    arms = tuple(arm for arm in ARMS if arm != "segmented_int8")
+    cadence = config.get("warmup_full_steps")
+    if cadence is None:
+        return arms
+    if (
+        not cadence or any(type(step) is not int for step in cadence)
+        or sorted(set(cadence)) != list(cadence) or cadence[0] != 0 or cadence[-1] != 7
+    ):
+        raise ValueError("invalid frozen warmup cadence")
+    return (*arms, SEMI_ARM)
+
 CAL3_RATIOS = (.1, .2, .35)
 SEED = flux.SEED
 WALL_BOUNDARY = "synchronized native Omni.generate, including encoding, preparation, denoising and VAE decode"
@@ -79,7 +94,7 @@ def _positive(seconds):
     return type(seconds) in (int, float) and math.isfinite(seconds) and seconds > 0
 
 
-def validate_execution(md, point, arm, trace):
+def validate_execution(md, point, arm, trace, *, warmup_full_steps=None):
     summary = md["summary"]
     config = md["run_config"]
     records = md.get("step_records", [])
@@ -103,7 +118,8 @@ def validate_execution(md, point, arm, trace):
     }
     _require(all(config.get(key) == value for key, value in expected_config.items()), "actual FLUX shape/CFG differs")
     cfg_execution = config["cfg_execution_plan"]["selected"]
-    _require(cfg_execution == ("batched" if arm == "joint_cfg" else "serial"), "actual CFG execution differs")
+    joint = arm in ("joint_cfg", SEMI_ARM)
+    _require(cfg_execution == ("batched" if joint else "serial"), "actual CFG execution differs")
     replay = config.get("replay") or {}
     if trace is None:
         _require(not replay.get("enabled"), "trace witness unexpectedly used replay")
@@ -112,18 +128,27 @@ def validate_execution(md, point, arm, trace):
     else:
         _require(replay.get("enabled") and replay["sha256"] == trace["sha256"], "reported replay digest differs")
     for actual, expected in zip(records, trace["steps"], strict=True):
-        _require(all(actual.get(key) == expected.get(key) for key in ("step", "phase", "kv_action", "indices")),
-                 "the executed token or KV trace differs")
+        step = expected["step"]
+        reuse_reference = arm == SEMI_ARM and step < 8 and step not in warmup_full_steps
+        expected_action = expected["kv_action"]
+        if arm == SEMI_ARM and step < 8:
+            expected_action = "update_active" if reuse_reference else "store_full"
+        _require(all(actual.get(key) == expected.get(key) for key in ("step", "phase", "indices"))
+                 and actual["kv_action"] == expected_action, "the executed token or KV trace differs")
+        if arm == SEMI_ARM:
+            _require(actual.get("contiguous_slice_commit") is reuse_reference,
+                     "the executed contiguous write contract differs")
         _require(actual.get("cfg_branch_count") == 2 and actual.get("transformer_computed") is True,
                  "the executed CFG branches or compute step differs")
         if expected["phase"] == "sparse":
             _require(actual["active_token_count"] == k, "the executed sparse step has a different token budget")
         else:
-            _require(actual["reference_policy"] == "full", "the executed dense step changed the refresh policy")
+            _require(actual["reference_policy"] == ("cached" if reuse_reference else "full"),
+                     "the executed complete step changed the reference schedule")
     graph = config.get("graph")
     persistent_kv_bytes = summary.get("persistent_kv_bytes")
-    if arm in ("full", "joint_cfg", "segmented_int8"):
-        branches = 2 if arm == "joint_cfg" else 1
+    if arm in ("full", "joint_cfg", "segmented_int8", SEMI_ARM):
+        branches = 2 if joint else 1
         _require(
             isinstance(graph, dict) and graph["graph_active"] and graph["fallback"] is False
             and graph["cfg_branches_per_replay"] == branches and graph["total_replays"] == 38 // branches,
@@ -147,15 +172,17 @@ def validate_execution(md, point, arm, trace):
         backends = set(summary["actual_backends"])
         _require({"int8_reference_storage", "triton_split_kv_online_int8"} <= backends,
                  "expected both packed INT8 reference storage and Triton split-KV attention")
-    elif arm in ("full", "joint_cfg"):
+    elif arm in ("full", "joint_cfg", SEMI_ARM):
         _require("int8_reference_storage" not in summary["actual_backends"], "expected BF16 reference storage")
     timing = md["timing"]
     intervals = timing["step_forward_device_seconds"]
     _require(len(intervals) == 28 and all(_positive(s) for s in intervals), "missing synchronized forward intervals")
-    full = [intervals[i] for i in flux.DENSE_STEPS]
+    semi_steps = [r["step"] for r in records if arm == SEMI_ARM and r["generated_only_calibration"]]
+    full = [intervals[i] for i in flux.DENSE_STEPS if i not in semi_steps]
     sparse = [intervals[i] for i in flux.SPARSE_STEPS]
     return {
         "dense_steps": len(full), "sparse_steps": len(sparse), "reuse_steps": 0,
+        "semi_warmup_steps": len(semi_steps), "semi_warmup_device_s": sum(intervals[i] for i in semi_steps),
         "cfg_execution": cfg_execution, "cfg_execution_plan": config["cfg_execution_plan"],
         "persistent_kv_bytes": persistent_kv_bytes,
         "graph": graph, "actual_backends": summary.get("actual_backends", []),
@@ -204,6 +231,7 @@ def _record(path, row):
 def _run_cell(
     worker, flux_assets, path, point, case, arm, repetition, *, warmup=False, trace_path=None,
     trace_origin=None, trace_reference=None, witness_arm=None, witness_output_digest=None,
+    warmup_full_steps=None,
 ):
     path.mkdir(parents=True)
     run_arm = witness_arm or arm
@@ -216,7 +244,8 @@ def _run_cell(
     try:
         trace = flux.read_json(trace_path) if trace_path is not None else None
         method, extra = flux.request_options(
-            run_arm, point.ratio, trace_path, side=point.side, collect_trace=witness_arm is not None
+            run_arm, point.ratio, trace_path, side=point.side, collect_trace=witness_arm is not None,
+            warmup_full_steps=warmup_full_steps
         )
         png = None if warmup else path / "output.png"
         result = flux.run_native(
@@ -236,7 +265,7 @@ def _run_cell(
         if md.get("step_records"):
             flux.write_json(steps_path, md["step_records"])
             row["step_records_sha256"] = flux.sha256(steps_path)
-        evidence = validate_execution(md, point, run_arm, trace)
+        evidence = validate_execution(md, point, run_arm, trace, warmup_full_steps=warmup_full_steps)
         row.update(
             status="PASS", request_wall_s=result["request_wall_seconds"], memory=memory,
             worker_denoise_memory=md.get("memory"), pipeline_timing=md["pipeline_timing"],
@@ -250,6 +279,7 @@ def _run_cell(
             row["trace_witness_output_sha256"] = witness_output_digest
             row["trace_png_match"] = row["output_sha256"] == witness_output_digest
         if witness_arm is not None:
+            row["timing_role"] = "trajectory_producer"
             row["trace_origin"] = f"native_serial_selector_{witness_arm}"
         if witness_arm is not None and not warmup:
             flux.write_json(path / "recorded_trace.json", md["fixed_mask_trace"])
@@ -340,7 +370,7 @@ def _standalone_capacity(flux_assets, point, root, traces, model, gpu_uuid):
     return rows
 
 
-def _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid):
+def _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid, *, cadence=None):
     rows = []
     done = set()
     terminal_error = None
@@ -354,6 +384,7 @@ def _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid):
                     warm = _run_cell(
                         worker, flux_assets, root / arm / f"rep{rep}" / "warmup", point, first, arm, rep,
                         warmup=True, trace_path=traces[first["case_tag"]][0] if arm != "fresh_dense" else None,
+                        warmup_full_steps=cadence,
                     )
                     if warm["status"] != "PASS":
                         terminal_error = {key: warm[key] for key in ("failure_kind", "error_type", "error")}
@@ -365,7 +396,7 @@ def _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid):
                         row = _run_cell(
                             worker, flux_assets, dest, point, case, arm, rep, trace_path=trace_path,
                             trace_origin=origin, trace_reference=str(trace_path.relative_to(root)) if trace_path else None,
-                            witness_output_digest=trace_png,
+                            witness_output_digest=trace_png, warmup_full_steps=cadence,
                         )
                         evidence = dict(row, point_manifest=str(dest.relative_to(root) / "manifest.json"))
                         if point.partition == "calibration" and rep == 0 and case is first:
@@ -463,6 +494,7 @@ def _observation(row):
         "source_id": row["source_id"], "ratio": row["active_ratio"], "request_wall_s": row["request_wall_s"],
         "denoise_wall_s": row["denoise_wall_s"], "full_steps": row["dense_steps"],
         "sparse_steps": row["sparse_steps"], "reuse_steps": row["reuse_steps"],
+        "semi_warmup_steps": row.get("semi_warmup_steps", 0), "semi_warmup_device_s": row.get("semi_warmup_device_s", 0.0),
         "full_device_s": row["full_device_total_s"], "steady_sparse_device_s": row["steady_sparse_device_s"],
         **capture_features(graph),
         "repetition": row["repetition"], "manifest": row["manifest"],
@@ -504,6 +536,9 @@ def _run(config_path, output):
     representative_sources = config.get("representative_sources", 24)
     points = experiment_points(bundle, config["run_mode"], representative_sources, config.get("h2_sides", SIDES))
     model = Path(config["models"]["flux"])
+    main_arms = main_table_arms(config)
+    include_int8 = config.get("include_int8_tradeoff", False)
+    cadence = config.get("warmup_full_steps")
     print("Verifying FLUX checkpoint components", flush=True)
     model_hashes = flux.verify_model(model, bundle)
     dependency_versions = {}
@@ -520,38 +555,49 @@ def _run(config_path, output):
         "wall_boundary": WALL_BOUNDARY,
         "separate_costs": ["model loading", "input resize", "warmup", "trace collection", "PNG writing", "CPU metrics"],
         "dtype": "bfloat16", "batch_size": 1, "steps": 28, "warmup_steps": 8, "refresh_step_index": 23,
-        "int8_role": "reference KV capacity variant, serial CFG",
+        "int8_role": "optional reference KV capacity variant, serial CFG",
+        "include_int8_tradeoff": include_int8, "warmup_full_steps": cadence,
         "standalone_int8_capacity": "1536px cases missing a serial Full-v4 matched trace use INT8's own selector",
         "joint_cfg": "Track A budget policy at K <= 921, explicit B2 request at larger K",
         "quality": "offline against paired PNGs",
         "points": [
             {"partition": p.partition, "side": p.side, "ratio": p.ratio, "repetitions": p.repetitions,
-             "cases": [case["case_tag"] for case in p.cases], "arms": list(ARMS)}
+             "cases": [case["case_tag"] for case in p.cases], "arms": list(main_arms)}
             for p in points
         ],
     }
     flux.write_json(output / "protocol.json", protocol)
     rows = []
     standalone = []
+    tradeoff_rows = []
     observations = output / "latency_observations.jsonl"
     with observations.open("x", encoding="utf-8") as stream:
         for point in points:
             root = output / point.directory
             root.mkdir(parents=True)
             traces = _prepare_traces(flux_assets, point, root, model, gpu_uuid)
-            for arm in ARMS:
-                for row in _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid):
+            for arm in main_arms:
+                for row in _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid, cadence=cadence):
                     row["manifest"] = f"{point.directory}/{row.pop('point_manifest')}"
                     rows.append(row)
                     obs = _observation(row)
                     if obs:
                         stream.write(json.dumps(obs, sort_keys=True, allow_nan=False) + "\n")
                 stream.flush()
-            standalone.extend(_standalone_capacity(flux_assets, point, root, traces, model, gpu_uuid))
+            if include_int8:
+                for row in _run_arm(flux_assets, point, root, "segmented_int8", traces, model, gpu_uuid):
+                    row["manifest"] = f"{point.directory}/{row.pop('point_manifest')}"
+                    tradeoff_rows.append(row)
+                standalone.extend(_standalone_capacity(flux_assets, point, root, traces, model, gpu_uuid))
+    if include_int8:
+        flux.write_json(output / "int8_tradeoff.json", {
+            "requests": tradeoff_rows, "standalone_capacity": standalone,
+            "summary": paired_summary(rows + tradeoff_rows)["capacity"],
+        })
     if standalone:
         flux.write_json(output / "standalone_capacity_probes.json", standalone)
     successes = sum(row["status"] == "PASS" for row in rows)
-    expected = sum(len(point.cases) * point.repetitions * len(ARMS) for point in points)
+    expected = sum(len(point.cases) * point.repetitions * len(main_arms) for point in points)
     flux.write_json(output / "native_records.json", rows)
     summary = paired_summary(rows)
     flux.write_json(output / "paired_summary.json", summary)
@@ -580,6 +626,7 @@ def _run(config_path, output):
         ],
         "standalone_capacity_probes": "standalone_capacity_probes.json" if standalone else None,
         "standalone_capacity_successes": sum(row["status"] == "PASS" for row in standalone),
+        "int8_tradeoff": "int8_tradeoff.json" if include_int8 else None,
         "native_trace_full_replay_png_pairs": len(trace_matches), "native_trace_full_replay_png_matches": sum(trace_matches),
         "quality_status": "PNG ready for offline scoring", "paired_summary": "paired_summary.json",
         "latency_observations": observations.name,

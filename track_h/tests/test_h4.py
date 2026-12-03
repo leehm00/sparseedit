@@ -53,3 +53,20 @@ def test_cold_online_trace_uses_calibration_warmup_receipt_not_heldout_time():
     result = evaluate(cal + heldout)["comparisons"][0]
     assert result["fit"]["capture_dispatch_s"] == pytest.approx(.2)
     assert result["mape_percent"] == pytest.approx(0.0)
+
+
+def test_semidense_work_is_fitted_only_from_hopper_cal3():
+    cal = [row("calibration", f"c{i}", ratio) for i in range(3) for ratio in (.1, .2, .35)]
+    heldout = [row("heldout", f"t{i}", .4) for i in range(48)]
+    for observation in (*cal, *heldout):
+        observation.update(runtime="semi_warmup_joint_cfg", semi_warmup_steps=5, full_steps=4)
+        observation["full_device_s"] = 4 * 1.7
+        observation["denoise_wall_s"] -= 5 * (1.7 - .8)
+        observation["request_wall_s"] -= 5 * (1.7 - .8)
+    for observation in cal:
+        observation["semi_warmup_device_s"] = 5 * .8
+    for observation in heldout:
+        observation["semi_warmup_device_s"] = 100
+    result = evaluate(cal + heldout)["comparisons"][0]
+    assert result["fit"]["t_gen_only_s"] == pytest.approx(.8)
+    assert result["mape_percent"] == pytest.approx(0)

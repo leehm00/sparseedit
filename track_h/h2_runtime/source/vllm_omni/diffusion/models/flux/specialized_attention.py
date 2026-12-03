@@ -190,16 +190,24 @@ def resolve_specialized_kv(
             True,
         )
 
-    indices = context.image_indices.to(device=image_key.device, dtype=torch.long).reshape(-1)
-    if indices.numel() != int(image_key.shape[1]):
-        raise SpecializedCacheError("specialized active indices do not match the compact image row count")
-    if context.layer_fusion and context.layer_positions and context.layer_image_rotary is not None:
-        positions = context.layer_kv_positions
-        image_cos, image_sin = context.layer_image_rotary
+    generated_only = getattr(context, "contiguous_slice_commit", False)
+    if generated_only:
+        if image_key.shape[1] != cache.generated_token_count:
+            raise SpecializedCacheError("contiguous submission requires every generated row")
+        segment = slice(text_tokens, text_tokens + cache.generated_token_count)
+        positions = None
+        image_cos, image_sin = cos_rows[segment], sin_rows[segment]
     else:
-        positions = (indices + text_tokens).unsqueeze(0)
-        image_cos = cos_rows.index_select(0, positions.reshape(-1))
-        image_sin = sin_rows.index_select(0, positions.reshape(-1))
+        indices = context.image_indices.to(device=image_key.device, dtype=torch.long).reshape(-1)
+        if indices.numel() != int(image_key.shape[1]):
+            raise SpecializedCacheError("specialized active indices do not match the compact image row count")
+        if context.layer_fusion and context.layer_positions and context.layer_image_rotary is not None:
+            positions = context.layer_kv_positions
+            image_cos, image_sin = context.layer_image_rotary
+        else:
+            positions = (indices + text_tokens).unsqueeze(0)
+            image_cos = cos_rows.index_select(0, positions.reshape(-1))
+            image_sin = sin_rows.index_select(0, positions.reshape(-1))
     if cache.submission_backend() == "fused":
         storage = cache.require_layer(stream, layer_index)
         backend = submit_rotated_kv(
@@ -210,6 +218,7 @@ def resolve_specialized_kv(
             cos=image_cos,
             sin=image_sin,
             scatter_positions=positions,
+            contiguous_start=text_tokens if generated_only else None,
             rope=rope,
             backend="auto",
         )
@@ -230,6 +239,7 @@ def resolve_specialized_kv(
             rotated_text_key,
             text_value,
             positions,
+            generated_only=generated_only,
         ),
         True,
     )

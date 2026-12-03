@@ -173,6 +173,9 @@ class QwenSparseDenoiser:
         )
 
     def _prepare_branch(self, branch, call, hidden_states):
+        if self.step in self.config.semi_warmup_steps:
+            generated = hidden_states[:, :self.generated_tokens]
+            return {**call, "hidden_states": generated}, generated, None
         if self.action == "full":
             return call, hidden_states, self.indices
         hidden_states = hidden_states.index_select(
@@ -234,12 +237,16 @@ class QwenSparseDenoiser:
                 **call,
             )
 
+        mode = "dense" if self.action == "full" else "sparse"
+        if self.step in self.config.semi_warmup_steps:
+            mode = "generated_only"
+
         def forward():
             return qwen_sparse_model_call(
                 self.pipeline.transformer,
                 cache=state.cache,
                 branch=branch,
-                mode="dense" if self.action == "full" else "sparse",
+                mode=mode,
                 active_indices=indices,
                 generated_tokens=self.generated_tokens,
                 full_img_shapes=self.full_img_shapes,
@@ -480,6 +487,8 @@ class QwenSparseDenoiser:
             "generated_tokens": self.generated_tokens,
             "reference_tokens": self.reference_tokens,
             "reference_tokens_stale_until_refresh": True,
+            "semi_warmup_step_indices": sorted(self.config.semi_warmup_steps),
+            "reference_full_step_indices": sorted(self.config.dense_steps - self.config.semi_warmup_steps),
             "velocity_reuse": "inactive_rows_only_no_step_skip",
         }
         if self.admission is not None:

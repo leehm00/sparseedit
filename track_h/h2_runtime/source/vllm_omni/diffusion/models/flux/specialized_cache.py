@@ -39,8 +39,39 @@ class SpecializedCacheError(RuntimeError):
     """Raised when a specialized cache is used inconsistently."""
 
 
-def calibration_cache_action(step, *, warmup, sparse, refresh, mode="full", freeze_step=None):
+def validate_warmup_full_steps(warmup, steps):
+    steps = tuple(steps)
+    if (
+        not steps
+        or any(type(step) is not int for step in steps)
+        or tuple(sorted(set(steps))) != steps
+        or steps[0] != 0
+        or steps[-1] != warmup - 1
+    ):
+        raise ValueError("warmup_full_steps must increase from step 0 through the final warmup step")
+    return steps
+
+
+def validate_warmup_neg_reuse_steps(warmup, steps, *, warmup_full_steps=None):
+    steps = tuple(steps)
+    full = set(warmup_full_steps or ())
+    if any(type(step) is not int or not 0 < step < warmup - 1 or step in full for step in steps):
+        raise ValueError("negative reuse requires interior warmup steps outside reference calibration")
+    if tuple(sorted(set(steps))) != steps:
+        raise ValueError("negative reuse steps must be unique and increasing")
+    return steps
+
+
+def calibration_cache_action(
+    step, *, warmup, sparse, refresh, mode="full", freeze_step=None, warmup_full_steps=None,
+):
     """Select KV work for a logical complete step, independent of token age."""
+    if warmup_full_steps is not None:
+        cadence = validate_warmup_full_steps(warmup, warmup_full_steps)
+        if mode != "full" or freeze_step is not None:
+            raise ValueError("periodic warmup requires full refresh and no legacy freeze")
+        if sparse and step < warmup:
+            return ("store_full", False) if step in cadence else ("update_active", True)
     if not sparse:
         return "none", False
     if (refresh and mode == "generated_only") or (
@@ -290,21 +321,29 @@ class SpecializedKVCache:
         image_value: torch.Tensor,
         rotated_text_key: torch.Tensor,
         text_value: torch.Tensor,
-        scatter_positions: torch.Tensor,
+        scatter_positions: torch.Tensor | None = None,
+        *,
+        generated_only: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if self.mode != "rotated":
             raise SpecializedCacheError("update_active_joint is only valid for the rotated specialized layout")
         storage = self.require_layer(stream, layer_index)
-        positions = _validate_scatter_indices(
-            scatter_positions,
-            rows=int(rotated_image_key.shape[1]) if isinstance(rotated_image_key, torch.Tensor) else -1,
-            limit=self.joint_token_count,
-            device=self.device,
-        )
+        if generated_only:
+            if scatter_positions is not None:
+                raise SpecializedCacheError("contiguous generated commits accept no scatter positions")
+            rows = self.generated_token_count
+        else:
+            scatter_positions = _validate_scatter_indices(
+                scatter_positions,
+                rows=int(rotated_image_key.shape[1]) if isinstance(rotated_image_key, torch.Tensor) else -1,
+                limit=self.joint_token_count,
+                device=self.device,
+            )
+            rows = int(scatter_positions.numel())
         self._validate_input(
             rotated_image_key,
             image_value,
-            rows=int(positions.numel()),
+            rows=rows,
             stream=stream,
         )
         self._validate_input(
@@ -315,8 +354,13 @@ class SpecializedKVCache:
         )
         storage.key[:, : self.text_token_count].copy_(rotated_text_key.detach())
         storage.value[:, : self.text_token_count].copy_(text_value.detach())
-        storage.key.index_copy_(1, positions, rotated_image_key.detach())
-        storage.value.index_copy_(1, positions, image_value.detach())
+        if generated_only:
+            generated = slice(self.text_token_count, self.text_token_count + rows)
+            storage.key[:, generated].copy_(rotated_image_key.detach())
+            storage.value[:, generated].copy_(image_value.detach())
+        else:
+            storage.key.index_copy_(1, scatter_positions, rotated_image_key.detach())
+            storage.value.index_copy_(1, scatter_positions, image_value.detach())
         storage.writes += 1
         self.write_events += 4
         self.text_writes += 1

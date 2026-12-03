@@ -193,6 +193,8 @@ class _PendingStep:
         "dense",
         "flow_time",
         "generated_only",
+        "negative_reused",
+        "batched_calibration",
         "graph_replayed",
         "indices",
         "kv_action",
@@ -496,11 +498,31 @@ def _diffuse_sparseedit_paper_original(
         # allocation. The Omni parent owns a different CUDA allocator.
         torch.accelerator.reset_peak_memory_stats(latents.device)
     specialized = variant != "baseline"
-    from .cfg_execution import CFGExecutionPlan, choose_cfg_execution, paper_joint_cfg_enabled
+    from .cfg_execution import (
+        CFGExecutionPlan, choose_cfg_execution, distributed_cfg_branch, paper_joint_cfg_enabled,
+        reused_negative_guidance,
+    )
 
     paper_enabled = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_BUDGET") == "1"
     paper_joint = paper_joint_cfg_enabled()
     serial_mode = session_mode()
+    cfg_size = getattr(getattr(pipeline.od_config, "parallel_config", None), "cfg_parallel_size", 1)
+    local_branch = guidance_group = None
+    if cfg_size > 1 or config.sparseedit_distributed_cfg:
+        from vllm_omni.diffusion.distributed.parallel_state import get_cfg_group
+
+        guidance_group = get_cfg_group()
+        local_branch = distributed_cfg_branch(
+            cfg_size, guidance_group.rank_in_group, enabled=config.sparseedit_distributed_cfg,
+            true_cfg=do_true_cfg, execution=config.sparseedit_cfg_execution,
+        )
+        if (not specialized or serial_mode != "off" or paper_enabled or config.sparseedit_prewarm_ratios
+                or config.sparseedit_online_reuse != "off" or callback_on_step_end is not None):
+            raise ValueError("distributed CFG uses fixed per-request graph reuse without route or prewarm")
+    neg_reuse_steps = frozenset(config.sparseedit_warmup_neg_reuse_steps)
+    previous_positive = previous_negative = None
+    if neg_reuse_steps and not do_true_cfg:
+        raise ValueError("negative reuse requires true CFG")
     online_mode = str(getattr(config, "sparseedit_online_reuse", "off"))
     if paper_enabled:
         if (
@@ -757,6 +779,7 @@ def _diffuse_sparseedit_paper_original(
             active_token_count=active_count,
         )
 
+    cadence = config.sparseedit_warmup_full_steps
     text_token_count = int(prompt_embeds.shape[1])
     cfg_requested = config.sparseedit_cfg_execution
     cfg_compatible = bool(
@@ -772,6 +795,8 @@ def _diffuse_sparseedit_paper_original(
         compatible=cfg_compatible,
     )
     cfg_batched = cfg_selected == "batched"
+    if config.sparseedit_semi_dense_joint_cfg and not cfg_batched:
+        raise ValueError("semi-dense Joint-CFG requires an admitted B2 execution plan")
     if paper_joint and not cfg_batched:
         raise ValueError("Track A online Joint-CFG requires equal branch positions and initial K <= 921")
     cfg_plan = None
@@ -1408,6 +1433,7 @@ def _diffuse_sparseedit_paper_original(
                     kv_action, generated_only = calibration_cache_action(
                         step, warmup=warmup, sparse=ratio < 1, refresh=refresh,
                         mode=config.sparseedit_refresh_mode, freeze_step=config.sparseedit_warmup_ref_freeze_step,
+                        warmup_full_steps=cadence,
                     )
                     if generated_only:
                         model_input, compact_ids, image_indices = latents, generated_ids, all_generated
@@ -1508,6 +1534,7 @@ def _diffuse_sparseedit_paper_original(
                 forward_start = _timed_event(latents.device)
                 if forward_start is not None:
                     forward_start.record()
+                batch_calibration = generated_only and config.sparseedit_semi_dense_joint_cfg
                 if cfg_plan is not None and not dense:
                     cfg_plan.bind_step(model_input)
                 prepared_this_step = condition_plan is not None and (
@@ -1590,6 +1617,7 @@ def _diffuse_sparseedit_paper_original(
                         layer_positions=layer_options[1],
                         layer_joint=layer_options[2],
                         request_position_view=current_position_view("positive"),
+                        contiguous_slice_commit=cadence is not None and generated_only,
                     )
                     negative_attention_context = (
                         FluxSparseAttentionContext(
@@ -1610,6 +1638,7 @@ def _diffuse_sparseedit_paper_original(
                             layer_positions=layer_options[1],
                             layer_joint=layer_options[2],
                             request_position_view=current_position_view("negative"),
+                            contiguous_slice_commit=cadence is not None and generated_only,
                         )
                         if do_true_cfg
                         else None
@@ -1659,7 +1688,7 @@ def _diffuse_sparseedit_paper_original(
                 ) -> dict[str, Any]:
                     if branch == "batched":
                         return _positive_kwargs(
-                            hidden_states=cfg_plan.input,
+                            hidden_states=model_input.expand(2, -1, -1) if batch_calibration else cfg_plan.input,
                             timestep=timestep.expand(2),
                             guidance=cfg_plan.guidance,
                             pooled_prompt_embeds=cfg_plan.pooled,
@@ -1773,7 +1802,20 @@ def _diffuse_sparseedit_paper_original(
                     )
                     prewarm_done = True
 
-                if cfg_batched and not dense:
+                negative_reused = step in neg_reuse_steps
+                if local_branch is not None:
+                    positive_rank = local_branch == "positive"
+                    context = positive_attention_context if positive_rank else negative_attention_context
+                    runner = (
+                        None if graph_state is None else graph_state.positive if positive_rank else graph_state.negative
+                    )
+                    local, graph_replayed = run_branch(local_branch, context, runner)
+                    positive, negative = guidance_group.all_gather(
+                        local[:, :output_count].contiguous(), separate_tensors=True,
+                    )
+                    positive_output, negative_output = positive, negative
+                    noise = None if stage_fusion and not dense else negative + float(true_cfg_scale) * (positive - negative)
+                elif cfg_batched and (not dense or batch_calibration):
                     batched_context = FluxSparseAttentionContext(
                         method="sparseedit",
                         kv_cache=unused_legacy,
@@ -1788,9 +1830,8 @@ def _diffuse_sparseedit_paper_original(
                         layer_positions=layer_options[1],
                         layer_joint=layer_options[2],
                         layer_share_condition=share_condition,
-                        request_position_view=position_plan.view(
-                            "positive", dense=False
-                        ),
+                        request_position_view=current_position_view("positive"),
+                        contiguous_slice_commit=cadence is not None and batch_calibration,
                         condition_view=condition_plan.view("batched")
                         if prepared_this_step
                         else None,
@@ -1804,7 +1845,7 @@ def _diffuse_sparseedit_paper_original(
                     positive_output, negative_output = positive, negative
                     noise = (
                         None
-                        if stage_fusion
+                        if stage_fusion and not dense
                         else negative[:, :output_count]
                         + float(true_cfg_scale)
                         * (positive[:, :output_count] - negative[:, :output_count])
@@ -1821,7 +1862,12 @@ def _diffuse_sparseedit_paper_original(
                             producer_start=forward_start
                         )
                     graph_replayed = graph_replayed or positive_graph
-                    if do_true_cfg:
+                    if negative_reused:
+                        noise = reused_negative_guidance(
+                            positive[:, :output_count], previous_positive, previous_negative,
+                            float(true_cfg_scale), config.sparseedit_warmup_neg_reuse_mode,
+                        )
+                    elif do_true_cfg:
                         assert negative_attention_context is not None
                         negative, negative_graph = run_branch(
                             "negative",
@@ -1836,6 +1882,9 @@ def _diffuse_sparseedit_paper_original(
                         graph_replayed = graph_replayed or negative_graph
                         positive_values = positive[:, :output_count]
                         negative_values = negative[:, :output_count]
+                        if neg_reuse_steps and step < warmup - 1:
+                            previous_positive = positive_values.detach().clone()
+                            previous_negative = negative_values.detach().clone()
                         noise = (
                             None
                             if stage_fusion and not dense
@@ -1954,6 +2003,8 @@ def _diffuse_sparseedit_paper_original(
                         dense=dense,
                         decision=decision,
                         generated_only=generated_only,
+                        negative_reused=negative_reused,
+                        batched_calibration=batch_calibration,
                         anchor_step=anchor_step,
                     )
                 )
@@ -2327,9 +2378,13 @@ def _diffuse_sparseedit_paper_original(
             "active_token_count": item.output_count,
             "active_ratio": item.output_count / count,
             "kv_action": item.kv_action,
-            "cfg_branch_count": 2 if do_true_cfg else 1,
+            "cfg_branch_count": 2 if do_true_cfg and not item.negative_reused else 1,
+            **({"negative_reused": bool(item.negative_reused)} if neg_reuse_steps else {}),
+            **({"distributed_cfg_local_branch": local_branch} if local_branch else {}),
+            **({"batched_calibration": bool(item.batched_calibration)} if config.sparseedit_semi_dense_joint_cfg else {}),
             "reference_policy": "cached" if not item.dense or item.generated_only else "full",
             "generated_only_calibration": bool(item.generated_only),
+            **({"contiguous_slice_commit": bool(item.generated_only)} if cadence is not None else {}),
             "execution_backend": item.cache_backend,
         }
         if paper_enabled:

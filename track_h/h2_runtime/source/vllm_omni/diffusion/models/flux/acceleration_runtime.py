@@ -217,8 +217,12 @@ def _validate_runtime(
     if parallel is not None:
         if getattr(parallel, "sequence_parallel_size", 1) > 1:
             raise ValueError(f"FLUX {config.method} currently requires sequence parallel size 1")
-        if getattr(parallel, "cfg_parallel_size", 1) > 1:
-            raise ValueError(f"FLUX {config.method} currently requires CFG parallel size 1")
+        cfg_size = getattr(parallel, "cfg_parallel_size", 1)
+        if cfg_size > 1 and not (
+            cfg_size == 2 and config.method == "sparseedit" and config.sparseedit_selector_protocol == "paper"
+            and config.sparseedit_runtime_variant == "graph_reuse" and config.sparseedit_distributed_cfg
+        ):
+            raise ValueError(f"FLUX {config.method} requires one GPU or opt-in two-rank SparseEdit CFG")
     paper_sparseedit = config.method == "sparseedit" and config.sparseedit_selector_protocol == "paper"
     legacy_cfg_rejected = config.method in {"ras", "regione", "spotedit"} or (
         config.method == "sparseedit" and not paper_sparseedit

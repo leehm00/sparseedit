@@ -47,6 +47,14 @@ def fit(calibration):
     out = mean(finite(row["request_wall_s"] - row["denoise_wall_s"]) for row in calibration)
     dense = mean(finite(r["full_device_s"], positive=True) / finite(r["full_steps"], positive=True)
                  for r in calibration)
+    semi_counts = {row.get("semi_warmup_steps", 0) for row in calibration}
+    if len(semi_counts) != 1:
+        raise ValueError("calibration requires one frozen Semi-Warmup cadence")
+    semi = finite(semi_counts.pop())
+    gen_only = (
+        mean(finite(row["semi_warmup_device_s"], positive=True) / semi for row in calibration)
+        if semi else 0.0
+    )
     cold = []
     for row in calibration:
         capture = row.get("calibration_capture", row)
@@ -55,6 +63,7 @@ def fit(calibration):
             equivalent_steps = trials / finite(capture.get("cfg_forwards_per_step", 2), positive=True)
             cold.append(max(0.0, finite(capture["capture_wall_s"]) - equivalent_steps * (alpha + beta * row["ratio"])))
     return dict(alpha_s=alpha, beta_s=beta, T_out_s=out, t_dense_s=dense, t_reuse_s=0.0,
+                t_gen_only_s=gen_only, semi_warmup_steps=semi,
                 capture_dispatch_s=mean(cold) if cold else None,
                 budget_ratios=[r for r, _ in samples], calibration_sources=sorted(grouped))
 
@@ -64,7 +73,10 @@ def predict(row, fit_values):
     sparse = finite(row["sparse_steps"])
     full = finite(row["full_steps"], positive=True)
     reused = finite(row["reuse_steps"])
-    if ratio >= 1 or full + sparse + reused != 28:
+    semi = finite(row.get("semi_warmup_steps", 0))
+    if semi != fit_values.get("semi_warmup_steps", 0):
+        raise ValueError("holdout Semi-Warmup work differs from the calibrated cadence")
+    if ratio >= 1 or full + semi + sparse + reused != 28:
         raise ValueError("online workload trace must cover the fixed 28 steps")
     step = finite(fit_values["alpha_s"] + fit_values["beta_s"] * ratio, positive=True)
     capture = finite(row.get("capture_trials", 0))
@@ -74,7 +86,8 @@ def predict(row, fit_values):
             raise ValueError("cold holdouts need cal3 capture timing")
         extra = capture / finite(row.get("cfg_forwards_per_step", 2), positive=True) * step
         extra += fit_values["capture_dispatch_s"]
-    return fit_values["T_out_s"] + full * fit_values["t_dense_s"] + sparse * step + extra
+    return (fit_values["T_out_s"] + full * fit_values["t_dense_s"] + sparse * step
+            + semi * fit_values.get("t_gen_only_s", 0.0) + extra)
 
 
 def evaluate(rows):

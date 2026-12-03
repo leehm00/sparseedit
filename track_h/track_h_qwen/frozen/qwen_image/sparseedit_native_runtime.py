@@ -30,12 +30,30 @@ class QwenSparseEditConfig:
     refresh_steps: int = 23
     num_steps: int = 28
     local_weight: float = 0.5
+    warmup_full_steps: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if not 0 < self.ratio <= 1:
             raise ValueError("ratio must be in (0, 1]")
         if (self.num_steps, self.warmup_steps, self.refresh_steps) != (28, 8, 23):
             raise ValueError("Qwen protocol fixes 28 steps, W8 and refresh 23")
+
+        cadence = self.warmup_full_steps
+        if cadence is not None and (
+            not cadence
+            or any(type(step) is not int for step in cadence)
+            or sorted(set(cadence)) != list(cadence)
+            or cadence[0] != 0
+            or cadence[-1] != self.warmup_steps - 1
+            or self.ratio == 1
+        ):
+            raise ValueError("semi-dense warmup requires an increasing cadence from 0 to 7 and a sparse budget")
+
+    @property
+    def semi_warmup_steps(self) -> frozenset[int]:
+        if self.warmup_full_steps is None:
+            return frozenset()
+        return frozenset(range(self.warmup_steps)).difference(self.warmup_full_steps)
 
     @property
     def dense_steps(self) -> frozenset[int]:
@@ -173,6 +191,7 @@ class SparseQwenAttention(nn.Module):
         self.branch = branch
         self.layer = layer
         self.dense = True
+        self.generated_only = False
         self.indices: torch.Tensor | None = None
         self.image_tokens = 0
         self.generated_tokens = 0
@@ -253,8 +272,9 @@ class SparseQwenAttention(nn.Module):
                     text_tokens=text_count,
                 )
         else:
-            if self.indices is None or hidden_states.shape[1] != self.indices.numel():
-                raise ValueError("compact Qwen rows must match active indices")
+            rows = self.generated_tokens if self.generated_only else self.indices.numel()
+            if hidden_states.shape[1] != rows:
+                raise ValueError("compact Qwen rows must match the active branch layout")
             state = self.cache.require(self.branch, self.layer)
             if state.key.device != hidden_states.device or state.value.device != hidden_states.device:
                 raise ValueError("partition layer KV must remain on its owning block device")
@@ -271,8 +291,13 @@ class SparseQwenAttention(nn.Module):
                 rotated_active = _rotate(img_key, self.query_image_freqs)
                 state.key[:, :text_count].copy_(rotated_text.detach())
                 state.value[:, :text_count].copy_(txt_value.detach())
-                _scatter_rows(state.key, self.indices, rotated_active, text_count)
-                _scatter_rows(state.value, self.indices, img_value, text_count)
+                if self.generated_only:
+                    generated = slice(text_count, text_count + self.generated_tokens)
+                    state.key[:, generated].copy_(rotated_active.detach())
+                    state.value[:, generated].copy_(img_value.detach())
+                else:
+                    _scatter_rows(state.key, self.indices, rotated_active, text_count)
+                    _scatter_rows(state.value, self.indices, img_value, text_count)
                 key, value = state.key, state.value
             else:
                 if state.key.shape[1] != self.image_tokens:
@@ -373,8 +398,11 @@ def qwen_sparse_model_call(
     **kwargs,
 ) -> torch.Tensor:
     """Run native Qwen; dense uses native math and sparse uses original RoPE rows."""
-    if mode not in ("dense", "sparse"):
-        raise ValueError("mode must be dense or sparse")
+    if mode not in ("dense", "sparse", "generated_only"):
+        raise ValueError("unsupported Qwen execution mode")
+    generated_only = mode == "generated_only"
+    if generated_only and (cache.mode != "ready" or active_indices is not None or prepare_only):
+        raise ValueError("generated-only Qwen execution requires direct slicing of ready KV")
     if (
         kwargs["hidden_states"].shape[0] != 1
         or kwargs["encoder_hidden_states"].shape[0] != 1
@@ -408,30 +436,27 @@ def qwen_sparse_model_call(
             raise ValueError("generated partition differs from native image layout")
         cache.layouts[branch] = layout
     else:
-        if active_indices is None:
-            raise ValueError("sparse call requires active indices")
-        if full_img_shapes is None:
-            raise ValueError("sparse call requires original full img_shapes")
         if full_img_shapes != img_shapes:
             raise ValueError("full img_shapes do not match original image context")
-        if (
-            active_indices.ndim != 1
-            or active_indices.dtype != torch.long
-            or active_indices.numel() == 0
-        ):
-            raise ValueError("active indices must be a nonempty int64 vector")
-        if generated_tokens is None or not 0 < generated_tokens <= image_tokens:
+        if not 0 < generated_tokens <= image_tokens:
             raise ValueError("sparse call requires the original generated token count")
-        if not prepared:
-            if bool((active_indices < 0).any()) or bool(
-                (active_indices >= generated_tokens).any()
+        if generated_only:
+            rows = generated_tokens
+        else:
+            if (
+                active_indices is None
+                or active_indices.ndim != 1
+                or active_indices.dtype != torch.long
+                or active_indices.numel() == 0
             ):
-                raise ValueError(
-                    "active indices exceed original generated image tokens"
-                )
-            if torch.unique(active_indices).numel() != active_indices.numel():
-                raise ValueError("active indices must be unique")
-        if kwargs["hidden_states"].shape[1] != active_indices.numel():
+                raise ValueError("active indices must be a nonempty int64 vector")
+            rows = active_indices.numel()
+            if not prepared:
+                if bool((active_indices < 0).any()) or bool((active_indices >= generated_tokens).any()):
+                    raise ValueError("active indices exceed original generated image tokens")
+                if torch.unique(active_indices).numel() != rows:
+                    raise ValueError("active indices must be unique")
+        if hidden.shape[1] != rows:
             raise ValueError("compact input must contain active generated rows only")
         if branch in cache.layouts and cache.layouts[branch] != layout:
             raise ValueError(
@@ -455,7 +480,7 @@ def qwen_sparse_model_call(
         partition = getattr(model, "_sparseedit_partition", None)
         if partition is not None:
             cache.local_aux.begin()
-        if mode == "sparse":
+        if mode != "dense":
             # The native full table supplies both original absolute image rows
             # and the text rows whose starting position depends on image shapes.
             full_rope = model.pos_embed(
@@ -463,10 +488,11 @@ def qwen_sparse_model_call(
                 max_txt_seq_len=text_count,
                 device=kwargs["hidden_states"].device,
             )
-            query_rope = (
-                full_rope[0].index_select(0, active_indices.to(full_rope[0].device)),
-                full_rope[1],
+            image_query_rope = (
+                full_rope[0][:generated_tokens] if generated_only
+                else full_rope[0].index_select(0, active_indices.to(full_rope[0].device))
             )
+            query_rope = (image_query_rope, full_rope[1])
             cache.last_query_rope = query_rope
         attention_kwargs = dict(kwargs.get("attention_kwargs") or {})
         if text_mask is not None:
@@ -497,16 +523,19 @@ def qwen_sparse_model_call(
             return kwargs
         for wrapper in wrappers:
             wrapper.dense = mode == "dense"
+            wrapper.generated_only = generated_only
             wrapper.image_tokens = image_tokens
             wrapper.generated_tokens = generated_tokens
             device = partition.layer_device(wrapper.layer) if partition is not None else hidden.device
             if partition is not None:
                 wrapper.local_attention_mask = cache.local_aux.local(
                     attention_kwargs.get("attention_mask"), device, slot=f"{branch}/mask")
-            if mode == "sparse":
+            if mode != "dense":
                 wrapper.configure(
                     image_tokens=image_tokens,
-                    indices=cache.local_aux.local(active_indices, device, slot=f"{branch}/indices"),
+                    indices=None if generated_only else cache.local_aux.local(
+                        active_indices, device, slot=f"{branch}/indices",
+                    ),
                     full_image_freqs=cache.local_aux.local(full_rope[0], device, slot=f"{branch}/full_rope"),
                     query_image_freqs=cache.local_aux.local(query_rope[0], device, slot=f"{branch}/query_rope"),
                     text_freqs=cache.local_aux.local(full_rope[1], device, slot=f"{branch}/text_rope"),

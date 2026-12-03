@@ -35,6 +35,22 @@ def choose_cfg_execution(mode, *, text_tokens, active_tokens, min_query_rows, co
     return "serial", "query_rows_below_threshold"
 
 
+def distributed_cfg_branch(world_size, rank, *, enabled, true_cfg, execution):
+    if world_size == 1 and not enabled:
+        return None
+    if not (world_size == 2 and rank in (0, 1) and enabled and true_cfg and execution == "serial"):
+        raise ValueError("distributed CFG requires two ranks, true CFG and unbatched branch execution")
+    return ("positive", "negative")[rank]
+
+
+def reused_negative_guidance(current, previous_positive, previous_negative, scale, mode):
+    if mode == "delta":
+        return current + (scale - 1.0) * (previous_positive - previous_negative)
+    if mode == "neg_direct":
+        return previous_negative + scale * (current - previous_negative)
+    raise ValueError(f"unsupported negative warmup reuse mode: {mode}")
+
+
 class CFGCachePool:
     """One allocation per layer; serial branches and joint calls use views."""
 

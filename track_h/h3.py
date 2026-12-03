@@ -90,17 +90,19 @@ class Run:
             for panel in panels:
                 side = panel["resolution"]
                 for arm, schedule in groups(panel, cases, config["run_mode"]):
-                    with flux.arm_worker(Path(config["models"]["flux"]), config["gpu_uuid"], arm, side, overlay) as args:
+                    cadence = config.get("warmup_full_steps")
+                    with flux.arm_worker(Path(config["models"]["flux"]), config["gpu_uuid"], arm, side, overlay,
+                                         cadence=cadence) as args:
                         worker, method, extras = args
                         first = cases[0]
                         warmup = run_native(worker, first["input_path"], first["instruction"], side, method, extras)
-                        flux.action_evidence(arm, warmup["runtime_metadata"])
+                        flux.action_evidence(arm, warmup["runtime_metadata"], cadence=cadence)
                         for repetition, case in schedule:
                             directory = self.directory(panel, arm, case, repetition)
                             png, trace = directory / "output.png", directory / "actions.json"
                             result = run_native(worker, case["input_path"], case["instruction"], side, method, extras, png)
                             md = result["runtime_metadata"]
-                            actions = flux.action_evidence(arm, md)
+                            actions = flux.action_evidence(arm, md, cadence=cadence)
                             write(trace, actions)
                             details = {
                                 "method": method, "requested_options": extras,
@@ -201,6 +203,11 @@ class Run:
 
         mode, uuid = config["run_mode"], config["gpu_uuid"]
         selected = panels(config.get("h3_panel"))
+        cadence = config.get("warmup_full_steps")
+        if cadence is not None:
+            for panel in selected:
+                if panel["model"] == "flux" and panel["resolution"] == 768:
+                    panel["arms"].append(flux.SEMI_ARM)
         self.receipt["panels"] = selected
         if mode not in ("cal3", "formal"):
             raise ValueError("H3 requires cal3 or formal run_mode")

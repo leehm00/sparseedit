@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Calibration and two-repetition fixed-trajectory H1 schedules."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 CALIBRATION_BUDGETS = (20, 10, 35)
 MEASUREMENT_ARMS = (
@@ -25,10 +25,22 @@ class Job:
     graph: bool = False
     repetition: int | None = None
     admission: bool = False
+    warmup_full_steps: tuple[int, ...] | None = None
 
     @property
     def identity(self):
         return self.case["case_id"], self.arm, self.repetition
+
+
+def with_semi_warmup(jobs, cadence):
+    if cadence is None:
+        return jobs
+    result = []
+    for job in jobs:
+        result.append(job)
+        if job.arm.startswith("full_sparsegraph"):
+            result.append(replace(job, arm=f"semi_warmup_graph{job.budget}", warmup_full_steps=tuple(cadence)))
+    return result
 
 
 def collect(case, budget):

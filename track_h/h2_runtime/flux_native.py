@@ -137,7 +137,12 @@ def validate_trace(trace, side, ratio):
     return trace
 
 
-def request_options(arm, ratio=.2, trace_path=None, *, collect_trace=False, side=768):
+def request_options(arm, ratio=.2, trace_path=None, *, collect_trace=False, side=768, warmup_full_steps=None):
+    if arm == "semi_warmup_joint_cfg":
+        if warmup_full_steps is None:
+            raise ValueError("Semi-Warmup requires the frozen Track W cadence")
+        method, opts = request_options("joint_cfg", ratio, trace_path, side=side, collect_trace=collect_trace)
+        return method, {**opts, "sparseedit_warmup_full_steps": tuple(warmup_full_steps)}
     if arm not in ARMS:
         raise ValueError(f"unknown H2 FLUX arm {arm!r}")
     can_collect = arm == "full" or (arm == "segmented_int8" and side == 1536)

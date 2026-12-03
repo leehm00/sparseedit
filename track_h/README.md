@@ -5,12 +5,12 @@
 ## 在 h20-server 启动
 
 ```bash
-git clone --branch track-h-serial-v2 https://github.com/leehm00/sparseedit.git "$HOME/sparseedit-track-h"
-cd "$HOME/sparseedit-track-h"
+git clone --branch track-h-warmup-pipeline-v3 https://github.com/leehm00/sparseedit.git "$HOME/sparseedit-track-h-v3"
+cd "$HOME/sparseedit-track-h-v3"
 bash track_h/run_h20.sh
 ```
 
-启动器使用历史 Oracle 解释器 `/home/hongmin/miniconda3/envs/oracle/bin/python`、`/data7/homie/models` 下的三个模型，以及 `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA`。它在 `/data7/homie/data/flux/results/flux-kontext/sparseedit-track-h/` 中为每次运行创建唯一目录。整轮使用同一张空闲的完整 H20。启动器按物理 UUID 检查当前分配、MIG 和计算进程，持有 UUID flock 后再次检查，并在模型加载前运行 BF16 SDPA 探针。探针及环境版本写入运行目录。环境中已有的 CUDA UUID 掩码会缩小可选范围。CUDA 数字掩码需有明确的 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 对应关系。
+启动器使用历史 Oracle 解释器 `/home/hongmin/miniconda3/envs/oracle/bin/python`、`/data7/homie/models` 下的三个模型，以及 `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA`。它在 `/data7/homie/data/flux/results/flux-kontext/sparseedit-track-h/` 中为每次运行创建唯一目录。未指定物理卡列表时，整轮使用同一张空闲的完整 H20。启动器按物理 UUID 检查当前分配、MIG 和计算进程，持有 UUID flock 后再次检查，并在模型加载前运行 BF16 SDPA 探针。探针及环境版本写入运行目录。环境中已有的 CUDA UUID 掩码会缩小可选范围。CUDA 数字掩码需有明确的 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 对应关系。
 
 默认从 `/data7/homie/datasets/GEdit-Bench` 的 Hugging Face Arrow 快照重建 54 张冻结 PNG，依赖 Oracle 环境中的 `datasets`、PyArrow 和 Pillow。运行器核对数据行的 key 以及所有 213 个素材文件的原始 SHA-256。Git 分支携带冻结清单、协议和回放轨迹。已有 `track_h_assets_v2.tar.gz` 可放在仓库根目录或 `track_h/` 中，启动器会优先使用该包并核对冻结清单。若目标机的 GEdit 快照或 PNG 编码与冻结输入有差异，使用这个原始素材包重跑。
 
@@ -55,7 +55,7 @@ python -u track_h/run_track_h.py \
 | 阶段 | 当前入口覆盖 | 收据中的缺项 |
 |---|---|---|
 | H1 | Qwen 1024px 全常驻 cal3 分段剖析、固定 20% 轨迹 Dense/Direct/Ready/SparseGraph、5 图 × 4 指令 L3 缓存对照 | Qwen 变长正负分支的 B2 Joint-CFG、在线 K+B。L3 缓存视觉塔特征和 VAE latent，语言模型按当前指令运行。 |
-| H2 | FLUX 768/1024/1536px 的 Dense、Direct、Standard、Full-v4、Joint-CFG、参考段 INT8。cal3 涵盖三档预算。较高预算的 Joint-CFG 显式请求 B2，并核对实际回放。 | 若 1536px Full-v4 无法生成配对轨迹，允许分开采集 INT8 的容量探针。探针为非配对结果。 |
+| H2 | FLUX 768/1024/1536px 的 Dense、Direct、Standard、Full-v4、Joint-CFG，以及使用晋级日程的 Semi-Warmup + Joint-CFG。cal3 涵盖三档预算。较高预算的 Joint-CFG 显式请求 B2，并核对实际回放。 | 传入 INT8 开关后，副表另计匹配对照和 1536px 容量探针。 |
 | H3 | FLUX 768px 的 Dense、Dense Graph、TeaCache、ToCa、RAS、RegionE、三个在线 SparseEdit 路径。FLUX 1024px 的非路由基线。LongCat 两个 Dense 对照。Qwen 全常驻 Dense，以及明示的固定 20% 补充臂。 | CFG4 SpotEdit、FLUX 1024px 在线路由，以及 LongCat、Qwen 缺少同协议移植的基线和在线配置。 |
 | H4 | 对同时具备三个冻结校准来源、多预算观测和 48 来源在线数据的同模型、同分辨率、同运行时配置做样本外预测。 | 缺任一数据的配置标为 BLOCKED。仅用 Hopper 的 cal3 数据估计系数，测试请求只提供预算、已执行步数和图捕获试运行次数等工作量特征。 |
 
@@ -66,3 +66,23 @@ python -u track_h/run_track_h.py \
 运行中的阶段状态写入 `session_progress.json`，各阶段的原始日志位于 `H1.log` 至 `H4.log`。结束后查看 `report.md` 和总 `completion.json`，以及对应阶段目录下的逐请求收据。结果归档包含报告、日志、收据、动作轨迹与输出 PNG。执行结束时会打印回传文件路径。
 
 回传运行目录旁的 `*_receipts.tar.gz` 和对应的 `*_receipts.tar.gz.sha256`。退出码 0 表示所有所选阶段通过，2 表示部分覆盖或部分结果，1 表示启动或执行错误，130 表示操作员中断。复跑使用新输出目录以便保留每次原始结果。
+
+
+## v3 可选实验
+
+```bash
+bash track_h/run_h20.sh --gpus 4,5,6,7 --representative-sources 48
+bash track_h/run_h20.sh --gpus 4,5 --run-mode cal3 --stages H1 H2
+bash track_h/run_h20.sh --gpus 4,5 --stages H5
+bash track_h/run_h20.sh --gpus 4,5 --run-mode cal3 --stages H2 --include-int8-tradeoff
+```
+
+H5 按命令行给出的先后次序使用前两个物理卡号。H5a 比较 Qwen 1024px
+阶段切分下的串行执行与下一请求预编码。H5b 比较 FLUX 1536px 和 Qwen 1024px 的
+Dense 与 SparseEdit 双卡 CFG。H5 报告单列各实验的执行状态和覆盖范围。
+加上 `--dry-run` 可核对 `h5_pair`、普通比较组分配、冻结素材及刷新日程。
+
+H2 的 INT8 副表写入 `int8_tradeoff.json`。主表状态取决于主表请求。
+Semi-Warmup 读取交付分支中的 `track_h/warmup_promotion.json`，以本地 W1
+的晋级日程运行。H1 的逐请求记录包含六段设备账本，正式模式另汇总 L3 视觉
+和参考图 VAE 的命中次数、设备耗时及同步请求墙钟。

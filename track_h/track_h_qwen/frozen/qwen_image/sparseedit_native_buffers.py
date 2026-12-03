@@ -82,7 +82,7 @@ class QwenStableBuffers:
                 forward()
         torch.cuda.current_stream().wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        with torch.cuda.graph(graph, stream=stream):
             output = forward()
         self.graph, self.graph_output = graph, output
         self.capture_count += 1

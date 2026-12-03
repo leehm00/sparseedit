@@ -194,13 +194,25 @@ def validate_session_pair(uncached, cached, *, expect_hit):
             "cached session executed with an unexpected hit count")
 
 
-def timing_summary(rows, *, dense):
+def timing_summary(rows, *, dense, include_device_ledger=False):
     full = sparse = 0.0
     full_count = sparse_count = 0
+    segments = dict(vl_encode=0.0, reference_vae_encode=0.0, warmup=0.0, sparse=0.0, refresh=0.0, vae_decode=0.0)
+    if dense:
+        segments["dense_after_warmup"] = 0.0
     for row in rows:
         seconds = row["cuda_seconds"]
         require(isfinite(seconds) and seconds >= 0, "invalid CUDA segment duration")
+        if row["segment"] in ("vl_encode", "reference_vae_encode", "vae_decode"):
+            segments[row["segment"]] += seconds
         if row["segment"] == "denoise_step":
+            step = row["step"]
+            phase = (
+                "warmup" if step < PROTOCOL["dense_prefix_steps"] else
+                "refresh" if step == PROTOCOL["dense_refresh_step"] and not dense else
+                "dense_after_warmup" if dense else "sparse"
+            )
+            segments[phase] += seconds
             action = "full" if dense or row["step"] in FULL_STEPS else "sparse"
             require(row["action"] == action, "segment action differs from denoising schedule")
             if action == "full":
@@ -219,6 +231,7 @@ def timing_summary(rows, *, dense):
         "sparse_steps": sparse_count,
         "full_cuda_seconds": full,
         "sparse_cuda_seconds": sparse,
+        **({"device_ledger_seconds": segments} if include_device_ledger else {}),
     }
 
 

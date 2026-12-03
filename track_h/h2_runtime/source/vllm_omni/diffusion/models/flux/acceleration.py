@@ -167,6 +167,11 @@ class FluxKontextAccelerationConfig:
     sparseedit_refresh_interval: int = 15
     sparseedit_refresh_mode: str = "full"
     sparseedit_warmup_ref_freeze_step: int | None = None
+    sparseedit_warmup_full_steps: tuple[int, ...] | None = None
+    sparseedit_semi_dense_joint_cfg: bool = False
+    sparseedit_warmup_neg_reuse_steps: tuple[int, ...] = ()
+    sparseedit_warmup_neg_reuse_mode: str = "delta"
+    sparseedit_distributed_cfg: bool = False
     sparseedit_locality_mode: str = "default"
     sparseedit_selector_protocol: str = "legacy"
     sparseedit_paper_mode: str = "forward"
@@ -261,7 +266,29 @@ class FluxKontextAccelerationConfig:
                 or self.sparseedit_refresh_mode != "generated_only"
             ):
                 raise ValueError("reference freeze requires generated_only and an interior warmup step")
-            if self.sparseedit_refresh_mode == "generated_only" and (
+            cadence = self.sparseedit_warmup_full_steps
+            if cadence is not None:
+                from .specialized_cache import validate_warmup_full_steps
+
+                validate_warmup_full_steps(self.sparseedit_warmup_steps, cadence)
+                if self.sparseedit_refresh_mode != "full" or freeze is not None:
+                    raise ValueError("periodic warmup requires full refresh")
+            if self.sparseedit_semi_dense_joint_cfg and cadence is None:
+                raise ValueError("semi-dense Joint-CFG requires a warmup cadence")
+            neg_reuse = self.sparseedit_warmup_neg_reuse_steps
+            if neg_reuse:
+                from .specialized_cache import validate_warmup_neg_reuse_steps
+
+                validate_warmup_neg_reuse_steps(self.sparseedit_warmup_steps, neg_reuse, warmup_full_steps=cadence)
+                if (self.sparseedit_refresh_mode != "full" or freeze is not None
+                        or self.sparseedit_semi_dense_joint_cfg or self.sparseedit_distributed_cfg
+                        or self.sparseedit_selector_protocol != "paper"
+                        or self.sparseedit_runtime_variant != "graph_reuse"
+                        or self.sparseedit_prewarm_ratios):
+                    raise ValueError("negative warmup reuse requires independent paper CFG branches and full refresh")
+                if self.sparseedit_warmup_neg_reuse_mode not in ("delta", "neg_direct"):
+                    raise ValueError("negative warmup reuse mode must be delta or neg_direct")
+            if (cadence is not None or self.sparseedit_refresh_mode == "generated_only") and (
                 self.sparseedit_selector_protocol != "paper"
                 or self.sparseedit_runtime_variant != "graph_reuse"
                 or self.sparseedit_cache_layout == "raw"
@@ -814,6 +841,11 @@ class FluxKontextAccelerationConfig:
             ),
             sparseedit_refresh_mode=str(resolved("sparseedit_refresh_mode", "full")),
             sparseedit_warmup_ref_freeze_step=resolved("sparseedit_warmup_ref_freeze_step", None),
+            sparseedit_warmup_full_steps=resolved("sparseedit_warmup_full_steps", None),
+            sparseedit_semi_dense_joint_cfg=bool(resolved("sparseedit_semi_dense_joint_cfg", False)),
+            sparseedit_warmup_neg_reuse_steps=resolved("sparseedit_warmup_neg_reuse_steps", ()),
+            sparseedit_warmup_neg_reuse_mode=str(resolved("sparseedit_warmup_neg_reuse_mode", "delta")),
+            sparseedit_distributed_cfg=bool(resolved("sparseedit_distributed_cfg", False)),
             sparseedit_locality_mode=str(
                 resolved("sparseedit_locality_mode", "default")
             ),
@@ -1076,6 +1108,7 @@ class FluxSparseAttentionContext:
     request_position_view: Any | None = None
     condition_view: Any | None = None
     layer_share_condition: bool = False
+    contiguous_slice_commit: bool = False
     layer_condition: torch.Tensor | None = field(default=None, init=False)
     stream: FluxStream | None = field(default=None, init=False)
     layer_index: int | None = field(default=None, init=False)

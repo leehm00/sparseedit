@@ -16,6 +16,8 @@ FLUX = Path("vllm_omni/diffusion/models/flux")
 TEA_HOOK = Path("vllm_omni/diffusion/cache/teacache/hook.py")
 PORT_SHA256 = "18048ea34a1be20abfad09b875ab4ca0a3ad0272a6560ea19f5ddd21ee2c3310"
 TEA = {"rel_l1_thresh": .2}
+JOINT_ARM = "sparseedit_k_b_joint_cfg_lane_q"
+SEMI_ARM = "sparseedit_semi_warmup_k_b_joint_cfg"
 TOCA = {
     "toca_fresh_ratio": .1, "toca_fresh_threshold": 4, "toca_ratio_scheduler": "ToCa-ddim50",
     "toca_score_mode": "cache_frequency", "toca_soft_fresh_weight": .25,
@@ -129,7 +131,7 @@ def overlay_source(base, scratch):
 
 
 @contextmanager
-def arm_worker(model, gpu_uuid, arm, side, overlay):
+def arm_worker(model, gpu_uuid, arm, side, overlay, *, cadence=None):
     from h2_runtime.flux_native import native_worker, request_options
 
     options = {"gpu_uuid": gpu_uuid, "dense_graph": arm == "dense_graph"}
@@ -147,12 +149,14 @@ def arm_worker(model, gpu_uuid, arm, side, overlay):
         options["source_root"] = overlay
         extras.update(knobs, cfg_ports_version="serial_v1")
     elif arm.startswith("sparseedit_"):
-        joint = arm == "sparseedit_k_b_joint_cfg_lane_q"
+        joint = arm in (JOINT_ARM, SEMI_ARM)
         only = arm == "sparseedit_k_only"
         method, extras = request_options("full", side=side)
         options.update(paper_budget=not only, paper_joint=joint, route=only, session="demand" if only else "off")
         if joint:
             extras.update(sparseedit_cfg_execution="budget", sparseedit_template_capacity=3)
+        if arm == SEMI_ARM:
+            extras["sparseedit_warmup_full_steps"] = cadence
     with native_worker(model, **options) as worker:
         yield worker, method, extras
 
@@ -161,7 +165,7 @@ def dense_actions():
     return [{"step": step, "action": "full"} for step in range(28)]
 
 
-def action_evidence(arm, metadata):
+def action_evidence(arm, metadata, *, cadence=None):
     if arm == "fresh_dense":
         if metadata["method"] != "dense" or metadata["summary"]["dense_steps"] != 28:
             raise ValueError("FLUX Fresh Dense path differs")
@@ -194,7 +198,7 @@ def action_evidence(arm, metadata):
     route = metadata["track_a_warmup_route"]
     graph = metadata["run_config"]["graph"]
     steps = metadata["step_records"]
-    joint = arm == "sparseedit_k_b_joint_cfg_lane_q"
+    joint = arm in (JOINT_ARM, SEMI_ARM)
     if (route["K"] not in (460, 921) or len(steps) != 28 or not graph["graph_active"]
             or graph["cfg_execution"] != ("batched" if joint else "serial")
             or graph["total_replays"] != metadata["summary"]["sparse_steps"] * (1 if joint else 2)):
@@ -202,19 +206,25 @@ def action_evidence(arm, metadata):
     if arm != "sparseedit_k_only" and (metadata["paper_budget"]["K"] != route["K"]
                                       or len(metadata["paper_budget"]["steps"]) != 28):
         raise ValueError("FLUX online K+B budget witness differs")
+    if arm == SEMI_ARM:
+        stores = [step["step"] for step in steps if step["kv_action"] == "store_full"]
+        contiguous = [step["step"] for step in steps if step.get("contiguous_slice_commit")]
+        if stores != [*cadence, 23] or contiguous != [step for step in range(8) if step not in cadence]:
+            raise ValueError("online Semi-Warmup cadence differs from the frozen calibration")
     return steps
 
 
 def latency_observation(arm, row, metadata, steps):
-    if arm not in ("sparseedit_k_b_lane_e", "sparseedit_k_b_joint_cfg_lane_q"):
+    if arm not in ("sparseedit_k_b_lane_e", JOINT_ARM, SEMI_ARM):
         return None
     computed = [step for step in steps if step["transformer_computed"]]
     timing = metadata["timing"]
     durations = timing["step_forward_device_seconds"]
     pairs = list(zip(computed, durations, strict=True))
-    dense = [duration for step, duration in pairs if not step["is_sparse_step"]]
+    semi = [duration for step, duration in pairs if step.get("contiguous_slice_commit")]
+    dense = [duration for step, duration in pairs if not step["is_sparse_step"] and not step.get("contiguous_slice_commit")]
     sparse = [duration for step, duration in pairs if step["is_sparse_step"]]
-    if len(dense) != 9 or len(sparse) < 2 or any(not isfinite(v) or v <= 0 for v in durations):
+    if len(dense) + len(semi) != 9 or len(sparse) < 2 or any(not isfinite(v) or v <= 0 for v in durations):
         raise ValueError("FLUX online K+B device timing intervals differ")
     graph = metadata["run_config"]["graph"]
     from h4 import capture_features
@@ -223,10 +233,11 @@ def latency_observation(arm, row, metadata, steps):
     capture.pop("capture_wall_s")
     return {
         "split": "heldout", "model": "flux", "resolution": row["resolution"], "repetition": row["repetition"],
-        "runtime": "joint_cfg" if arm.endswith("lane_q") else "full",
+        "runtime": {JOINT_ARM: "joint_cfg", SEMI_ARM: "semi_warmup_joint_cfg"}.get(arm, "full"),
         "source_id": row["source_id"], "ratio": metadata["run_config"]["active_token_count"] / 2304,
         "request_wall_s": row["request_wall_s"], "denoise_wall_s": timing["denoise_wall_seconds"],
         "full_steps": len(dense), "sparse_steps": len(sparse), "reuse_steps": len(steps) - len(computed),
         "full_device_s": sum(dense), "steady_sparse_device_s": mean(sparse[1:]),
+        "semi_warmup_steps": len(semi), "semi_warmup_device_s": sum(semi),
         **capture,
     }

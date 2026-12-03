@@ -63,7 +63,8 @@ class Run:
         }
 
     def request(self, torch, pipeline, case, arm, *, mode, budget=None, trace=None, producer=None,
-                graph=False, admission=False, cache=None, session_index=None, prompt=None, repetition=None):
+                graph=False, admission=False, cache=None, session_index=None, prompt=None, repetition=None,
+                warmup_full_steps=None):
         rows = self.receipt["requests"]
         index = len(rows)
         relative = Path("requests") / f"{index:04d}_{case['case_id']}_{arm}"
@@ -86,6 +87,7 @@ class Run:
             "input_sha256": case["input_sha256"],
             "source_pixel_sha256": case["source_pixel_sha256"],
             "prompt_sha256": digest_json(case["prompt"] if prompt is None else prompt),
+            "instruction": case["prompt"] if prompt is None else prompt,
             "model_sha256": self.receipt["model"]["runtime_file_sha256"],
             "protocol_sha256": digest_json(PROTOCOL),
             "budget_percent": budget,
@@ -110,7 +112,8 @@ class Run:
         self.receipt["active_request"] = {"case_id": case["case_id"], "arm": arm, "repetition": repetition}
         image, measured, executed, states = native_request(
             torch, pipeline, case, mode=mode, budget=budget, graph=graph, trace=trace, cache=cache,
-            session=session, prompt=prompt, admission=admission, identity=identity, source_hashes=self.receipt["source_sha256"],
+            session=session, prompt=prompt, admission=admission, identity=identity,
+            source_hashes=self.receipt["source_sha256"], warmup_full_steps=warmup_full_steps,
         )
         if executed is None:
             write_json(directory / "actions.json", {
@@ -155,7 +158,7 @@ class Run:
             row, executed, states = self.request(
                 torch, pipeline, job.case, job.arm, mode=job.mode, budget=job.budget, graph=job.graph,
                 trace=bound_trace if producer is not None else None, producer=producer,
-                admission=job.admission, repetition=job.repetition,
+                admission=job.admission, repetition=job.repetition, warmup_full_steps=job.warmup_full_steps,
             )
             if is_producer:
                 require(producer is None, "fixed trajectory producer ran twice")
@@ -226,6 +229,17 @@ class Run:
                     "instruction_index": step,
                     "vision_hit_count": sum(candidate["cache_events"]["vision"]),
                     "vae_hit_count": sum(candidate["cache_events"]["vae"]),
+                    "uncached_wall_s": ref["request_wall_seconds"],
+                    "cached_wall_s": candidate["request_wall_seconds"],
+                    "vision_tower_seconds_saved": sum(
+                        row["cuda_seconds"] for row in ref["segments"] if row["segment"] == "vision_tower"
+                    ) - sum(
+                        row["cuda_seconds"] for row in candidate["segments"] if row["segment"] == "vision_tower"
+                    ),
+                    "reference_vae_seconds_saved": (
+                        ref["device_ledger_seconds"]["reference_vae_encode"]
+                        - candidate["device_ledger_seconds"]["reference_vae_encode"]
+                    ),
                     "uncached_manifest": ref["manifest_path"],
                     "uncached_manifest_sha256": ref["manifest_sha256"],
                     "cached_manifest": candidate["manifest_path"],
@@ -241,6 +255,12 @@ class Run:
             "vision_features_reused": True,
             "reference_vae_latents_reused": True,
             "language_model_forward": "full_multimodal_forward_per_cfg_branch",
+            "vision_cache_hits": sum(row["vision_hit_count"] for row in checks),
+            "reference_vae_cache_hits": sum(row["vae_hit_count"] for row in checks),
+            "total_uncached_wall_s": sum(row["uncached_wall_s"] for row in checks),
+            "total_cached_wall_s": sum(row["cached_wall_s"] for row in checks),
+            "vision_tower_seconds_saved": sum(row["vision_tower_seconds_saved"] for row in checks),
+            "reference_vae_seconds_saved": sum(row["reference_vae_seconds_saved"] for row in checks),
         }
 
     def session_arm(self, torch, pipeline, case, prompts, cache):
@@ -275,8 +295,11 @@ class Run:
         self.receipt["source_sha256"] = source_identity()
         pipeline, runtime = load_pipeline(torch, model)
         self.receipt["native_runtime"] = runtime
-        calibration = calibration_jobs(cases["calibration"])
-        formal = heldout_jobs(cases["primary"]) if mode == "formal" else []
+        from track_h_qwen.schedule import with_semi_warmup
+
+        cadence = config.get("warmup_full_steps")
+        calibration = with_semi_warmup(calibration_jobs(cases["calibration"]), cadence)
+        formal = with_semi_warmup(heldout_jobs(cases["primary"]), cadence) if mode == "formal" else []
         self.receipt["coverage"] = {
             "frozen_calibration_sources": len(cases["calibration"]),
             "frozen_heldout_sources": len(cases["primary"]) if formal else 0,
@@ -335,7 +358,9 @@ class Run:
                 require(image.format == "PNG" and image.size == (1024, 1024), "H1 output PNG has wrong format or size")
                 image.verify()
             verify_artifact(self.output, row["action_trace_path"], row["action_trace_sha256"])
-            totals = timing_summary(row["segments"], dense=row["budget_percent"] is None)
+            totals = timing_summary(
+                row["segments"], dense=row["budget_percent"] is None, include_device_ledger=True,
+            )
             require(all(row[key] == value for key, value in totals.items()), "H1 aggregate step timings differ")
 
 

@@ -95,6 +95,7 @@ def _build_kernel() -> Any:
         ov_head_stride: tl.constexpr,
         cos_row_stride: tl.constexpr,
         BLOCK: tl.constexpr,
+        CONTIGUOUS_START: tl.constexpr,
     ):
         pid = tl.program_id(0)
         row = pid // n_heads
@@ -115,7 +116,10 @@ def _build_kernel() -> Any:
         y_even = x_even * cos - x_odd * sin
         y_odd = x_even * sin + x_odd * cos
 
-        out_row = tl.load(IDX + row)
+        if CONTIGUOUS_START is None:
+            out_row = tl.load(IDX + row)
+        else:
+            out_row = CONTIGUOUS_START + row
         ok_base = out_row * ok_row_stride + head * ok_head_stride
         tl.store(OK + ok_base + even, y_even.to(OK.dtype.element_ty), mask=mask2)
         tl.store(OK + ok_base + odd, y_odd.to(OK.dtype.element_ty), mask=mask2)
@@ -144,7 +148,8 @@ def _launch_triton(
     out_value: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    scatter_positions: torch.Tensor,
+    scatter_positions: torch.Tensor | None,
+    contiguous_start: int | None,
 ) -> None:
     head_dim = int(normalized_key.shape[-1])
     num_heads = int(normalized_key.shape[-2])
@@ -159,7 +164,7 @@ def _launch_triton(
         out_value,
         cos,
         sin,
-        scatter_positions,
+        scatter_positions if scatter_positions is not None else normalized_key,
         # Keyword name must match the JIT signature (``n_heads``); Triton
         # matches constexpr arguments by name, so ``num_heads`` would raise.
         n_heads=num_heads,
@@ -174,6 +179,7 @@ def _launch_triton(
         ov_head_stride=int(out_value.stride(2)),
         cos_row_stride=int(cos.stride(0)),
         BLOCK=block,
+        CONTIGUOUS_START=contiguous_start,
         num_warps=1,
     )
 
@@ -204,7 +210,8 @@ def submit_rotated_kv(
     out_value: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
-    scatter_positions: torch.Tensor,
+    scatter_positions: torch.Tensor | None = None,
+    contiguous_start: int | None = None,
     rope: Any | None = None,
     backend: str = "auto",
 ) -> RotaryBackend:
@@ -237,9 +244,15 @@ def submit_rotated_kv(
         raise ValueError(
             f"cos/sin must be [rows, head_dim/2] matching {key.shape[1]} rows, got {tuple(cos_rows.shape)}"
         )
-    positions = scatter_positions.reshape(-1).to(device=key.device, dtype=torch.long)
-    if positions.numel() != key.shape[1]:
-        raise ValueError("scatter_positions must contain one entry per active row")
+    positions = None
+    if contiguous_start is None:
+        if scatter_positions is None:
+            raise ValueError("a scatter map or contiguous offset is required")
+        positions = scatter_positions.reshape(-1).to(device=key.device, dtype=torch.long)
+        if positions.numel() != key.shape[1]:
+            raise ValueError("scatter_positions must contain one entry per active row")
+    elif scatter_positions is not None or not 0 <= contiguous_start <= out_key.shape[1] - key.shape[1]:
+        raise ValueError("invalid contiguous write range")
 
     wanted_triton = backend in {"auto", "triton"}
     if wanted_triton and triton_available(key.device):
@@ -251,14 +264,20 @@ def submit_rotated_kv(
             cos=cos_rows,
             sin=sin_rows,
             scatter_positions=positions,
+            contiguous_start=contiguous_start,
         )
         return "triton"
     if backend == "triton" and not triton_available(key.device):
         raise RuntimeError("fused rotary backend requested Triton, but Triton/CUDA is unavailable")
 
     rotated = _torch_rotation(key, cos_rows, sin_rows, rope)
-    out_key.index_copy_(1, positions, rotated)
-    out_value.index_copy_(1, positions, values)
+    if contiguous_start is None:
+        out_key.index_copy_(1, positions, rotated)
+        out_value.index_copy_(1, positions, values)
+    else:
+        segment = slice(contiguous_start, contiguous_start + key.shape[1])
+        out_key[:, segment].copy_(rotated)
+        out_value[:, segment].copy_(values)
     return "torch_cuda_reference" if key.device.type == "cuda" else "torch_cpu_reference"
 
 

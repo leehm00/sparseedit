@@ -539,7 +539,7 @@ class NativeWorker:
         parallel_config = data_module.DiffusionParallelConfig(
             ulysses_degree=1,
             ring_degree=1,
-            cfg_parallel_size=1,
+            cfg_parallel_size=getattr(args, "cfg_parallel_size", 1),
             tensor_parallel_size=1,
         )
         started = time.perf_counter()
@@ -626,12 +626,14 @@ class NativeWorker:
             method=method, extra_args=extra_args, seed=seed, height=height, width=width
         )
         if self.device_type == "cuda":
-            self.torch.cuda.synchronize()
+            for ordinal in range(getattr(self.args, "cfg_parallel_size", 1)):
+                self.torch.cuda.synchronize(ordinal)
             self.torch.cuda.reset_peak_memory_stats()
         started = time.perf_counter()
         outputs = self.omni.generate(prompt, sampling_params_list=sampling_params_list, use_tqdm=False)
         if self.device_type == "cuda":
-            self.torch.cuda.synchronize()
+            for ordinal in range(getattr(self.args, "cfg_parallel_size", 1)):
+                self.torch.cuda.synchronize(ordinal)
         wall = time.perf_counter() - started
         images = self.extract_images_from_outputs(outputs)
         if not images:

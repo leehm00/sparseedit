@@ -28,7 +28,8 @@ from hopper_io import seal_result, sha, verified_assets, write
 
 ROOT = Path(__file__).resolve().parent
 LOCK_ROOT = Path("/tmp")
-STAGES = ("H1", "H2", "H3", "H4")
+DEFAULT_STAGES = ("H1", "H2", "H3", "H4")
+STAGES = (*DEFAULT_STAGES, "H5")
 DEFAULT_MODELS = {
     "qwen": "/mnt/sda1/models/Qwen-Image-Edit",
     "flux": "/mnt/sda1/experiments/flux_a40_kontext_28step_20260912/models/FLUX.1-Kontext-dev",
@@ -229,7 +230,9 @@ def run_stages(args, models, assets, output, receipt, selection=None, cancelled=
             receipt["cuda_preflight"] = h20.cuda_probe(uuid, output / "h20_preflight.log")
         config = dict(models=models, gpu_uuid=uuid, assets=str(assets),
                       prior_results=str(output), run_mode=args.run_mode,
-                      representative_sources=args.representative_sources)
+                      representative_sources=args.representative_sources,
+                      include_int8_tradeoff=args.include_int8_tradeoff,
+                      warmup_full_steps=args.warmup_full_steps)
         if selection:
             config.update(selection)
         if args.h20:
@@ -350,6 +353,36 @@ def write_workload_report(output, receipt):
     (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def run_h5(args, models, assets, output, states, indices, devices):
+    from h5 import selected_pair
+
+    uuids = selected_pair(indices, devices)
+    started = perf_counter()
+    with ExitStack() as stack:
+        witnesses = {}
+        for uuid in sorted(uuids):
+            _, before, under = stack.enter_context(admit_gpu(uuid, args.h20))
+            witnesses[uuid] = {"before": before, "under_lock": under}
+        for ordinal, uuid in enumerate(uuids):
+            witnesses[uuid]["cuda_preflight"] = h20.cuda_probe(uuid, output / f"H5_gpu_{ordinal}_preflight.log")
+        config = dict(models=models, assets=str(assets), run_mode=args.run_mode, gpu_uuids=uuids,
+                      warmup_full_steps=args.warmup_full_steps, lock_witnesses=witnesses)
+        config_path = output / "h5_config.json"
+        write(config_path, config)
+        dest = output / "H5"
+        states["H5"] = {"status": "RUNNING", "gpu_uuids": uuids}
+        env = {
+            **os.environ, "CUDA_VISIBLE_DEVICES": ",".join(uuids),
+            "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+            "DIFFUSION_ATTENTION_BACKEND": h20.ATTENTION_BACKEND,
+        }
+        with (output / "H5.log").open("x") as log:
+            rc = run_child([sys.executable, "-u", str(ROOT / "h5.py"), "--config", str(config_path),
+                            "--output", str(dest)], log, env, None)
+        result = stage_result("H5", dest, rc)
+        states["H5"] = {**result, "gpu_uuids": uuids, "locks": witnesses, "wall_seconds": perf_counter() - started}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--h20", action="store_true", help="use the historical H20 server profile")
@@ -360,14 +393,20 @@ def main(argv=None):
     p.add_argument("--gedit", type=Path, default=h20.GEDIT, help="GEdit-Bench snapshot for --h20")
     p.add_argument("--output", type=Path)
     p.add_argument("--run-mode", choices=("cal3", "formal"), default="formal")
-    p.add_argument("--stages", choices=STAGES, nargs="+", default=list(STAGES))
+    p.add_argument("--stages", choices=STAGES, nargs="+", default=list(DEFAULT_STAGES))
     p.add_argument("--representative-sources", type=int, choices=(24, 48), default=24)
+    p.add_argument("--include-int8-tradeoff", action="store_true",
+                   help="measure the optional FLUX reference KV capacity comparison")
     p.add_argument("--dry-run", action="store_true")
     for name in DEFAULT_MODELS:
         p.add_argument(f"--{name}-model", type=Path)
     p.add_argument("--qwen-python", type=Path)
     args = p.parse_args(argv)
+    cadence_file = ROOT / "warmup_promotion.json"
+    args.warmup_full_steps = json.loads(cadence_file.read_text())["warmup_full_steps"] if cadence_file.is_file() else None
     stages = selected_stages(args.stages)
+    single_stages = tuple(stage for stage in stages if stage != "H5")
+    dual_stage = "H5" in stages
     indices = ()
     assignments = {}
     if args.gpus is not None:
@@ -377,10 +416,12 @@ def main(argv=None):
             indices = parse_indices(args.gpus)
         except ValueError as exc:
             p.error(str(exc))
-        if len(indices) > 1:
-            assignments = assign_workloads(indices, stages)
+        if len(indices) > 1 and single_stages:
+            assignments = assign_workloads(indices, single_stages)
             if not assignments:
-                p.error("multiple GPUs require at least one of H1, H2 or H3")
+                p.error("multiple GPUs require at least one of H1, H2 or H3 for the single-GPU comparisons")
+    if dual_stage and (not args.h20 or len(indices) < 2):
+        p.error("H5 requires --gpus with at least two distinct physical GPU indices")
     defaults = h20.MODELS if args.h20 else DEFAULT_MODELS
     models = {name: str(Path(getattr(args, f"{name}_model") or default).resolve())
               for name, default in defaults.items()}
@@ -393,13 +434,16 @@ def main(argv=None):
             plan = {"stages": {s: (ROOT / (s.lower() + ".py")).is_file() for s in stages},
                     "asset_files": len(identity["files"]), "model_paths_present": {
                         name: Path(path).is_dir() for name, path in models.items()
-                    }, "run_mode": args.run_mode}
+                    }, "run_mode": args.run_mode, "include_int8_tradeoff": args.include_int8_tradeoff,
+                    "warmup_full_steps": args.warmup_full_steps}
             if args.h20:
                 plan.update(profile="h20", model_paths=models, planned_output=str(args.output),
                             asset_origin=identity.get("origin", str(args.assets)),
                             asset_manifest_sha256=identity.get("manifest_sha256"), **h20.environment())
             if indices:
                 plan["physical_gpu_indices"] = indices
+            if dual_stage:
+                plan["h5_pair"] = indices[:2]
             if assignments:
                 plan["workloads"] = {index: {work.name: list(work.stages) for work in items}
                                      for index, items in assignments.items()}
@@ -415,11 +459,13 @@ def main(argv=None):
         path.relative_to(ROOT).as_posix(): sha(path) for path in sorted(ROOT.rglob("*"))
         if path.is_file() and not path.is_symlink() and not (exclude & set(path.relative_to(ROOT).parts))
     }
+    exported_commit = ROOT.parent / "SOURCE_COMMIT"
     version = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True)
+    commit = exported_commit.read_text().strip() if exported_commit.is_file() else version.stdout.strip()
     receipt = dict(
         phase="Track_H", status="FAIL", gpu_uuid=args.gpu_uuid, run_mode=args.run_mode, batch_size=1,
-        started_utc=datetime.now(timezone.utc).isoformat(), stages={s: {"status": "PENDING"} for s in stages},
-        source_sha256=code, git_commit=version.stdout.strip() if version.returncode == 0 else None,
+        started_utc=datetime.now(timezone.utc).isoformat(), stages={s: {"status": "PENDING"} for s in single_stages},
+        source_sha256=code, git_commit=commit if re.fullmatch(r"[0-9a-f]{40}", commit) else None,
     )
     if assignments:
         receipt.pop("stages")
@@ -436,12 +482,34 @@ def main(argv=None):
             if missing:
                 raise ValueError(f"Physical GPU indices outside the visible full H20 allocation: {missing}")
             if assignments:
-                receipt["unused_physical_indices"] = [index for index in indices if index not in assignments]
+                used = set(assignments) | (set(indices[:2]) if dual_stage else set())
+                receipt["unused_physical_indices"] = [index for index in indices if index not in used]
                 run_workloads(args, models, assets, output, receipt, assignments, devices)
-            else:
+            elif single_stages:
                 if indices:
                     receipt["gpu_uuid"] = devices[indices[0]]
                 run_stages(args, models, assets, output, receipt)
+            if dual_stage:
+                if assignments:
+                    dual = dict(status="PENDING", physical_index=list(indices[:2]),
+                                gpu_uuid=[devices[index] for index in indices[:2]], stages={})
+                    receipt["workloads"]["dual-gpu-pipeline"] = dual
+                    states = dual["stages"]
+                else:
+                    states = receipt["stages"]
+                states["H5"] = {"status": "PENDING"}
+                try:
+                    run_h5(args, models, assets, output, states, indices, devices)
+                except (ValueError, RuntimeError, BlockingIOError):
+                    states["H5"] = {"status": "FAIL", "error": traceback.format_exc()}
+                status = states["H5"]["status"]
+                if assignments:
+                    dual.update(status=status, wall_seconds=states["H5"].get("wall_seconds", 0))
+                receipt["status"] = (
+                    "PASS" if status == "PASS" and (not single_stages or receipt["status"] == "PASS")
+                    else "FAIL" if status == "FAIL" and receipt["status"] == "FAIL"
+                    else "PARTIAL"
+                )
     except KeyboardInterrupt:
         receipt.update(status="INTERRUPTED", error="Interrupted by operator")
     except Exception:

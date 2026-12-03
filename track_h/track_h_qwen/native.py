@@ -185,7 +185,8 @@ def request_kwargs(torch, case, image, prompt):
 
 
 def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, trace=None,
-                   cache=None, session=False, prompt=None, admission=False, identity=None, source_hashes=None):
+                   cache=None, session=False, prompt=None, admission=False, identity=None, source_hashes=None,
+                   warmup_full_steps=None):
     from PIL import Image
 
     raw = case["input_path"].read_bytes()
@@ -273,7 +274,10 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
                 ledger.commit()
                 return value
 
-        runner = ObservedDenoiser(pipeline, QwenSparseEditConfig(ratio=budget / 100), mode=mode, graph=graph)
+        runner = ObservedDenoiser(
+            pipeline, QwenSparseEditConfig(ratio=budget / 100, warmup_full_steps=warmup_full_steps),
+            mode=mode, graph=graph,
+        )
 
     executed_trace = None
     states = None
@@ -321,7 +325,7 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
         "timing_scope": "synchronized native preprocessing, conditioning, denoising, decode and image postprocess",
         "denoising_wall_seconds": ledger.denoise_wall_seconds,
         "segments": segments,
-        **timing_summary(segments, dense=mode == "dense"),
+        **timing_summary(segments, dense=mode == "dense", include_device_ledger=True),
         "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated(),
         "peak_cuda_reserved_bytes": torch.cuda.max_memory_reserved(),
         "runtime": runtime,
