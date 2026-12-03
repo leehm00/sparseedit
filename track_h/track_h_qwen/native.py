@@ -15,24 +15,25 @@ from .contracts import PROTOCOL, digest_json, require, sha_file, timing_summary,
 DEVICE = "cuda:0"
 
 
-def resident_placement(pipeline, dtype):
+def resident_placement(pipeline, dtype, *, encoder_device=DEVICE):
     require(not getattr(pipeline, "_all_hooks", None) and not getattr(pipeline, "hf_device_map", None),
             "pipeline has offload hooks or a dispatch device map")
     placement = {}
     for name in ("transformer", "text_encoder", "vae"):
+        device = encoder_device if name == "text_encoder" else DEVICE
         model = getattr(pipeline, name)
         require(not getattr(model, "hf_device_map", None), f"{name} has an offload device map")
         for path, mod in model.named_modules():
             require(not getattr(mod, "_hf_hook", None), f"{name}.{path} has an offload hook")
         parameter_bytes = 0
         for path, tensor in model.named_parameters():
-            require(str(tensor.device) == DEVICE, f"{name}.{path} is not resident on {DEVICE}")
+            require(str(tensor.device) == device, f"{name}.{path} is not resident on {device}")
             require(tensor.dtype == dtype, f"{name}.{path} has unexpected parameter dtype {tensor.dtype}")
             parameter_bytes += tensor.numel() * tensor.element_size()
         require(parameter_bytes > 0, f"{name} has no resident parameters")
         for path, tensor in model.named_buffers():
-            require(str(tensor.device) == DEVICE, f"{name}.{path} buffer is not resident on {DEVICE}")
-        placement[name] = {"device": DEVICE, "dtype": str(dtype), "parameter_bytes": parameter_bytes}
+            require(str(tensor.device) == device, f"{name}.{path} buffer is not resident on {device}")
+        placement[name] = {"device": device, "dtype": str(dtype), "parameter_bytes": parameter_bytes}
     return placement
 
 
@@ -89,11 +90,89 @@ def patch(obj, name, build_wrapper):
         setattr(obj, name, original)
 
 
+class EncoderMemoryLedger:
+    """Use separate CUDA allocator peak counters on either side of the denoise boundary."""
+
+    def __init__(self, torch, pipeline, residency, conditioning):
+        require(residency in ("resident", "decoupled"), "unknown Qwen encoder residency arm")
+        self.cuda = torch.cuda
+        self.pipeline = pipeline
+        self.dtype = torch.bfloat16
+        self.residency = residency
+        self.conditioning = conditioning
+        self.phases = {}
+        self.restore_encoder = False
+        self.cuda.empty_cache()
+        self.start_phase()
+
+    def memory(self):
+        return {"allocated_bytes": self.cuda.memory_allocated(), "reserved_bytes": self.cuda.memory_reserved()}
+
+    def peak(self):
+        return {"allocated_bytes": self.cuda.max_memory_allocated(), "reserved_bytes": self.cuda.max_memory_reserved()}
+
+    def request_peak(self):
+        peak = self.peak()
+        return {name: max([value, *(phase["peak"][name] for phase in self.phases.values())])
+                for name, value in peak.items()}
+
+    def start_phase(self):
+        self.entry = self.memory()
+        self.cuda.reset_peak_memory_stats()
+
+    def finish_phase(self, name):
+        peak = self.peak()
+        self.phases[name] = {
+            "entry": self.entry,
+            "end": self.memory(),
+            "peak": peak,
+            "peak_increase": {field: value - self.entry[field] for field, value in peak.items()},
+        }
+
+    def begin_denoise(self):
+        fields = {"positive_prompt": 2, "negative_prompt": 2, "reference_latents": 1}
+        require(self.conditioning.keys() == fields.keys() and all(
+            len(self.conditioning[name]) == count and self.conditioning[name][0] is not None
+            and all(str(tensor.device) == DEVICE for tensor in self.conditioning[name] if tensor is not None)
+            for name, count in fields.items()
+        ), "Qwen encoder memory calibration requires completed CUDA conditioning for both branches and the VAE")
+        self.finish_phase("pre_denoise")
+        self.start_phase()
+        started = time.perf_counter()
+        encoder_device = DEVICE
+        if self.residency == "decoupled":
+            self.restore_encoder = True
+            self.pipeline.text_encoder.to("cpu")
+            encoder_device = "cpu"
+        self.cuda.synchronize()
+        self.cuda.empty_cache()
+        self.transition_wall_seconds = time.perf_counter() - started
+        self.denoise_placement = resident_placement(self.pipeline, self.dtype, encoder_device=encoder_device)
+        self.finish_phase("encoder_transition")
+        self.start_phase()
+
+    def end_denoise(self):
+        self.finish_phase("denoise")
+        self.start_phase()
+
+    def finish_request(self):
+        self.cuda.synchronize()
+        self.finish_phase("post_denoise")
+        return {"residency": self.residency, "phases": self.phases, "request_peak": self.request_peak(),
+                "denoise_placement": self.denoise_placement, "transition_wall_seconds": self.transition_wall_seconds}
+
+    def restore(self):
+        if self.restore_encoder:
+            self.pipeline.text_encoder.to(DEVICE)
+            self.cuda.synchronize()
+
+
 class DeviceLedger:
     """Bracket native work on the request stream without synchronizing each segment."""
 
-    def __init__(self, torch):
+    def __init__(self, torch, encoder_memory=None):
         self.cuda = torch.cuda
+        self.encoder_memory = encoder_memory
         self.segments = []
         self.step = 0
         self.branches = 0
@@ -113,13 +192,20 @@ class DeviceLedger:
     def end(self, started):
         name, identity, cuda_start, wall_start, allocated_start = started
         cuda_end = self.event()
+        host_seconds = (time.perf_counter_ns() - wall_start) * 1e-9
+        allocated_end = self.cuda.memory_allocated()
+        if self.encoder_memory is None:
+            peak = {"allocated_bytes": self.cuda.max_memory_allocated(),
+                    "reserved_bytes": self.cuda.max_memory_reserved()}
+        else:
+            peak = self.encoder_memory.request_peak()
         self.segments.append((cuda_start, cuda_end, {
             "segment": name, **identity,
-            "host_enqueue_seconds": (time.perf_counter_ns() - wall_start) * 1e-9,
+            "host_enqueue_seconds": host_seconds,
             "allocated_bytes_at_start": allocated_start,
-            "allocated_bytes_at_end": self.cuda.memory_allocated(),
-            "request_peak_allocated_bytes_so_far": self.cuda.max_memory_allocated(),
-            "request_peak_reserved_bytes_so_far": self.cuda.max_memory_reserved(),
+            "allocated_bytes_at_end": allocated_end,
+            "request_peak_allocated_bytes_so_far": peak["allocated_bytes"],
+            "request_peak_reserved_bytes_so_far": peak["reserved_bytes"],
         }))
 
     @contextmanager
@@ -135,6 +221,8 @@ class DeviceLedger:
         if self.branches == 0:
             if self.step == 0:
                 self.cuda.synchronize()
+                if self.encoder_memory is not None:
+                    self.encoder_memory.begin_denoise()
                 self.denoise_started = time.perf_counter()
             self.open_step = self.start("denoise_step", step=self.step, action=action)
         self.branches += 1
@@ -149,6 +237,8 @@ class DeviceLedger:
         if self.step == PROTOCOL["steps"]:
             self.cuda.synchronize()
             self.denoise_wall_seconds = time.perf_counter() - self.denoise_started
+            if self.encoder_memory is not None:
+                self.encoder_memory.end_denoise()
 
     def read(self):
         require(self.step == 28 and self.branches == 0 and self.open_step is None,
@@ -195,15 +285,20 @@ def prepared_input(case):
 
 def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, trace=None,
                    cache=None, session=False, prompt=None, admission=False, identity=None, source_hashes=None,
-                   warmup_full_steps=None, prepared_image=None):
+                   warmup_full_steps=None, prepared_image=None, encoder_residency=None):
     digest, image = prepared_input(case) if prepared_image is None else prepared_image
     require(digest == case["input_sha256"], "Qwen prepared input belongs to a different source")
     kwargs = request_kwargs(torch, case, image, prompt)
     observations = {"vision": [], "vae": []}
     conditioning = {}
     torch.cuda.synchronize()
-    torch.cuda.reset_peak_memory_stats()
-    ledger = DeviceLedger(torch)
+    encoder_memory = None
+    if encoder_residency is None:
+        torch.cuda.reset_peak_memory_stats()
+    else:
+        require(cache is None and not session and not admission, "Qwen encoder memory calibration requires fresh inputs")
+        encoder_memory = EncoderMemoryLedger(torch, pipeline, encoder_residency, conditioning)
+    ledger = DeviceLedger(torch, encoder_memory)
 
     def prompt_wrap(original):
         def encode(*args, **call):
@@ -256,10 +351,15 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
             return original(**call)
         return forward
 
+    def observe_commit(value):
+        ledger.commit()
+        if encoder_memory is not None and ledger.step == PROTOCOL["steps"]:
+            conditioning["final_euler_latents"] = (value[0],)
+
     def step_wrap(original):
         def step(*args, **call):
             value = original(*args, **call)
-            ledger.commit()
+            observe_commit(value)
             return value
         return step
 
@@ -276,7 +376,7 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
 
             def _scheduler_step(self, *args, **call):
                 value = super()._scheduler_step(*args, **call)
-                ledger.commit()
+                observe_commit(value)
                 return value
 
         runner = ObservedDenoiser(
@@ -286,9 +386,12 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
 
     executed_trace = None
     states = None
+    memory_record = None
     with ExitStack() as stack:
         stack.enter_context(image)
         stack.enter_context(torch.no_grad())
+        if encoder_memory is not None:
+            stack.callback(encoder_memory.restore)
         stack.enter_context(patch(pipeline, "encode_prompt", prompt_wrap))
         stack.enter_context(patch(pipeline, "_encode_vae_image", vae_wrap))
         stack.enter_context(patch(pipeline.vae, "decode", decode_wrap))
@@ -323,24 +426,33 @@ def native_request(torch, pipeline, case, *, mode, budget=None, graph=False, tra
             if trace is not None:
                 require(digest_json(executed_trace.payload()["steps"]) == digest_json(trace.payload()["steps"]),
                         "executed masks differ from the fixed trajectory")
+        if encoder_memory is not None:
+            require("final_euler_latents" in conditioning, "Qwen encoder memory calibration lacks final denoising state")
+            memory_record = encoder_memory.finish_request()
 
     segments = ledger.read()
     require(len(images) == 1 and images[0].size == (1024, 1024), "Qwen did not return one 1024px output")
+    request_peak = memory_record["request_peak"] if memory_record is not None else {
+        "allocated_bytes": torch.cuda.max_memory_allocated(),
+        "reserved_bytes": torch.cuda.max_memory_reserved(),
+    }
     record = {
         "request_wall_seconds": request_wall_seconds,
         "timing_scope": "synchronized native preprocessing, conditioning, denoising, decode and image postprocess",
         "denoising_wall_seconds": ledger.denoise_wall_seconds,
         "segments": segments,
         **timing_summary(segments, dense=mode == "dense", include_device_ledger=True),
-        "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated(),
-        "peak_cuda_reserved_bytes": torch.cuda.max_memory_reserved(),
+        "peak_cuda_allocated_bytes": request_peak["allocated_bytes"],
+        "peak_cuda_reserved_bytes": request_peak["reserved_bytes"],
         "runtime": runtime,
         "cache_events": observations,
         "conditioning": {
             name: [None if t is None else tensor_sha(torch, t) for t in values]
             for name, values in conditioning.items()
-        } if session else {},
+        } if session or memory_record is not None else {},
     }
+    if memory_record is not None:
+        record["encoder_memory"] = memory_record
     return images[0], record, executed_trace, states
 
 

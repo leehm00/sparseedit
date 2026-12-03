@@ -48,7 +48,12 @@ bash track_h/run_h20.sh --gpus 4,5 --run-mode cal3 --stages H2 --include-int8-tr
 
 H1–H4 多卡运行按模型和分辨率分配独立比较组。每组的配对方案和来源保持同一 UUID。
 H5 分别记录 Qwen 1024px 跨卡阶段流水线、Qwen 1024px 双卡 CFG 和 FLUX 1536px 双卡 CFG。
-以 `--dry-run` 输出中的 `warmup_full_steps` 确认是否冻结了 A40 晋级日程。
+H2 正式主表包含同轨迹 Full-v4 条件编码器常驻与 Pinned Host 解耦的配对对照。
+`encoder_memory_comparison.json` 记录同步去噪 allocated、reserved 峰值差与逐字节 PNG 一致率。
+H1 的 `encoder_memory_calibration.json` 记录 Qwen2.5-VL 在首个 DiT 步前解耦的同种子对照。
+
+当前 A40 校准的四个 Semi-Warmup 档位均超过质量门槛，H20 保持标准八步 Warmup。
+干跑输出中的 `warmup_full_steps` 表示当前发布的刷新日程。
 
 ## 回传
 

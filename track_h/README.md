@@ -82,6 +82,7 @@ H5 按命令行给出的先后次序使用前两个物理卡号。H5a 比较 Qwe
 Dense 与 SparseEdit 双卡 CFG。H5 报告单列各实验的执行状态和覆盖范围。
 加上 `--dry-run` 可核对 `h5_pair`、普通比较组分配、冻结素材及刷新日程。
 
+H2 主表包含同轨迹 Full-v4 与 Pinned Host 编码器解耦，记录去噪阶段的 allocated、reserved 峰值与逐字节 PNG 一致率。H1 的三来源固定 20% 轨迹校准记录 Qwen2.5-VL 解耦的对应数据。
 H2 的 INT8 副表写入 `int8_tradeoff.json`。主表状态取决于主表请求。
 Semi-Warmup 读取交付分支中的 `track_h/warmup_promotion.json`，以本地 W1
 的晋级日程运行。H1 的逐请求记录包含六段设备账本，正式模式另汇总 L3 视觉

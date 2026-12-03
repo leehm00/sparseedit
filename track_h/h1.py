@@ -52,6 +52,7 @@ class Run:
     def __init__(self, config, output):
         self.output = output
         self.config = config
+        self.encoder_memory_requests = []
         self.receipt = {
             "schema_version": 1,
             "phase": "H1",
@@ -69,10 +70,11 @@ class Run:
 
     def request(self, torch, pipeline, case, arm, *, mode, budget=None, trace=None, producer=None,
                 graph=False, admission=False, cache=None, session_index=None, prompt=None, repetition=None,
-                warmup_full_steps=None, prepared_image=None, deferred_index=None):
-        rows = self.receipt["requests"]
+                warmup_full_steps=None, prepared_image=None, deferred_index=None, encoder_residency=None):
+        rows = self.receipt["requests"] if encoder_residency is None else self.encoder_memory_requests
         index = len(rows) if deferred_index is None else deferred_index
-        relative = Path("requests") / f"{index:04d}_{case['case_id']}_{arm}"
+        folder = "requests" if encoder_residency is None else "encoder_memory_requests"
+        relative = Path(folder) / f"{index:04d}_{case['case_id']}_{arm}"
         directory = self.output / relative
         directory.mkdir(parents=True, exist_ok=False)
         session = session_index is not None
@@ -85,6 +87,8 @@ class Run:
             timing_role = "admission"
         elif trace is None and budget is not None:
             timing_role = "trajectory_producer"
+        elif encoder_residency is not None:
+            timing_role = "encoder_memory_calibration"
         details = {
             "case_id": case["case_id"],
             "split": case["split"],
@@ -119,7 +123,7 @@ class Run:
             torch, pipeline, case, mode=mode, budget=budget, graph=graph, trace=trace, cache=cache,
             session=session, prompt=prompt, admission=admission, identity=identity,
             source_hashes=self.receipt["source_sha256"], warmup_full_steps=warmup_full_steps,
-            prepared_image=prepared_image,
+            prepared_image=prepared_image, encoder_residency=encoder_residency,
         )
         def persist():
             if executed is None:
@@ -228,6 +232,67 @@ class Run:
         self.receipt["latency_observations"] = {
             "path": path.name, "sha256": sha_file(path), "rows": len(observations), "scope": "calibration_only",
         }
+
+    def encoder_memory_calibration(self, torch, pipeline, cases):
+        from track_h_qwen.frozen.qwen_image.sparseedit_native_trace import load_qwen_trace
+
+        budget = 20
+        producers = {row["case_id"]: row for row in self.receipt["requests"]
+                     if row["split"] == "calibration" and row["arm"] == f"direct_collect{budget}"}
+        pairs = []
+        expected = []
+        fields = ("positive_prompt", "negative_prompt", "reference_latents", "final_euler_latents")
+        for index, case in enumerate(cases):
+            producer = producers[case["case_id"]]
+            trace_path = verify_artifact(self.output, producer["action_trace_path"], producer["action_trace_sha256"])
+            trace = load_qwen_trace(trace_path)
+            order = ("resident", "decoupled") if index % 2 == 0 else ("decoupled", "resident")
+            rows = {}
+            for residency in order:
+                arm = f"encoder_{residency}"
+                expected.append((case["case_id"], arm, 0))
+                rows[residency], _, _ = self.request(
+                    torch, pipeline, case, arm, mode="ready", budget=budget, trace=trace, producer=producer,
+                    repetition=0, encoder_residency=residency,
+                )
+            resident, decoupled = rows["resident"], rows["decoupled"]
+            checks = {field: bool(resident["conditioning"].get(field))
+                      and resident["conditioning"][field] == decoupled["conditioning"].get(field) for field in fields}
+            checks["output_png"] = resident["output_sha256"] == decoupled["output_sha256"]
+            checks["action_trace"] = resident["action_trace_sha256"] == decoupled["action_trace_sha256"]
+            resident_peak = resident["encoder_memory"]["phases"]["denoise"]["peak"]
+            decoupled_peak = decoupled["encoder_memory"]["phases"]["denoise"]["peak"]
+            pairs.append({
+                "case_id": case["case_id"], "source_pixel_sha256": case["source_pixel_sha256"],
+                "arm_execution_order": order,
+                "arms": {residency: {
+                    "manifest_path": row["manifest_path"], "manifest_sha256": row["manifest_sha256"],
+                    **row["encoder_memory"],
+                } for residency, row in rows.items()},
+                "denoise_peak_saved_bytes": {field: resident_peak[field] - decoupled_peak[field]
+                                             for field in ("allocated_bytes", "reserved_bytes")},
+                "parity": {"passed": all(checks.values()), "exact_sha256": checks},
+            })
+
+        self.validate_requests(self.encoder_memory_requests, expected)
+        status = "PASS" if pairs and all(pair["parity"]["passed"] for pair in pairs) else "FAIL"
+        path = self.output / "encoder_memory_calibration.json"
+        write_json(path, {
+            "schema_version": 1, "status": status, "scope": "calibration_only", "model": PROTOCOL["model"],
+            "resolution": PROTOCOL["height"], "seed": PROTOCOL["seed"],
+            "denoiser": "SparseEdit Ready Eager", "budget_percent": budget,
+            "allocator": "PyTorch CUDA allocated and reserved bytes with synchronized phase peaks",
+            "pre_denoise_scope": "native request entry to encoder transition, including both CFG encodes and VAE reference encode",
+            "denoise_scope": "first DiT forward through final Euler commit, with the peak reset after the encoder transition",
+            "encoder_transition_scope": "Qwen2.5-VL moves to CPU in the decoupled arm. Both arms trim unused CUDA cache.",
+            "request_peak_scope": "native request including the encoder transition and ending before encoder restoration",
+            "pairs": pairs,
+        })
+        self.receipt["encoder_memory_calibration"] = {
+            "path": path.name, "sha256": sha_file(path), "status": status, "pairs": len(pairs),
+        }
+        verify_artifact(self.output, path.name, self.receipt["encoder_memory_calibration"]["sha256"])
+        require(status == "PASS", "Qwen encoder memory calibration failed exact same-seed parity")
 
     def session(self, torch, pipeline, cases, prompts):
         cache = SessionCache()
@@ -386,6 +451,7 @@ class Run:
             parity = self.receipt["session_parity"]
             verify_artifact(self.output, parity["path"], parity["sha256"])
 
+        self.encoder_memory_calibration(torch, pipeline, cases["calibration"])
         require(resident_placement(pipeline, torch.bfloat16) == runtime["parameter_placement"],
                 "resident placement changed during measurements")
         self.receipt["coverage"].pop("coverage_counts_are_targets")

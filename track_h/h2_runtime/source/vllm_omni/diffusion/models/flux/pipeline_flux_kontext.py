@@ -805,7 +805,37 @@ class FluxKontextPipeline(
         if serial_mode == "idle_prewarm":
             self._track_a_idle_prewarm = None
         # 1. Prepare text embeddings
+        encoder_mode = os.environ.get("SPARSEEDIT_FLUX_ENCODER_RESIDENCY", "resident")
+        if encoder_mode not in ("resident", "pinned_host"):
+            raise ValueError("FLUX encoder residency must be resident or pinned_host")
+        if encoder_mode == "pinned_host" and device.type != "cuda":
+            raise ValueError("pinned-host FLUX encoder residency requires CUDA")
+        ledger_memory = device.type == "cuda" and (
+            encoder_mode == "pinned_host" or os.environ.get("SPARSEEDIT_FLUX_STAGE_MEMORY") == "1"
+        )
         encode_wall_started = time.perf_counter()
+        encoder_scope = nullcontext()
+        encoder_bytes = {}
+        if ledger_memory and encoder_mode == "resident":
+            for name in ("text_encoder", "text_encoder_2"):
+                model = getattr(self, name)
+                encoder_bytes[name] = sum(t.numel() * t.element_size() for t in model.parameters())
+        if encoder_mode == "pinned_host":
+            encoders = getattr(self, "_sparseedit_host_encoders", None)
+            if encoders is None:
+                from .encoder_residency import EncoderStorage
+
+                encoders = {
+                    name: EncoderStorage((getattr(self, name),), lambda t: t.detach().cpu().pin_memory())
+                    for name in ("text_encoder", "text_encoder_2")
+                }
+                self._sparseedit_host_encoders = encoders
+            encoder_bytes = {name: state.total_bytes for name, state in encoders.items()}
+            from contextlib import ExitStack
+
+            encoder_scope = ExitStack()
+        else:
+            encoders = {}
         formal_memory = device.type == "cuda" and os.environ.get("SPARSEEDIT_TRACK_A_FORMAL_MEMORY") == "1"
         if formal_memory:
             torch.cuda.reset_peak_memory_stats(device)
@@ -813,40 +843,43 @@ class FluxKontextPipeline(
         if track_a_profile:
             encoding_start, encoding_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
             encoding_start.record()
-        prompt_embeds, pooled_prompt_embeds, text_ids = self.encode_prompt(
-            prompt=prompt,
-            prompt_2=prompt_2,
-            device=device,
-            num_images_per_prompt=num_images_per_prompt,
-            prompt_embeds=prompt_embeds,
-            pooled_prompt_embeds=pooled_prompt_embeds,
-            max_sequence_length=max_sequence_length,
-        )
+        with encoder_scope:
+            for state in encoders.values():
+                encoder_scope.enter_context(state.activated(lambda t: t.detach().to(device, non_blocking=True)))
+            prompt_embeds, pooled_prompt_embeds, text_ids = self.encode_prompt(
+                prompt=prompt,
+                prompt_2=prompt_2,
+                device=device,
+                num_images_per_prompt=num_images_per_prompt,
+                prompt_embeds=prompt_embeds,
+                pooled_prompt_embeds=pooled_prompt_embeds,
+                max_sequence_length=max_sequence_length,
+            )
 
-        if do_true_cfg:
-            def encode_negative():
-                return self.encode_prompt(
-                    prompt=negative_prompt, prompt_2=negative_prompt_2,
-                    prompt_embeds=negative_prompt_embeds, pooled_prompt_embeds=negative_pooled_prompt_embeds,
-                    device=device, num_images_per_prompt=num_images_per_prompt,
-                    max_sequence_length=max_sequence_length,
-                )
+            if do_true_cfg:
+                def encode_negative():
+                    return self.encode_prompt(
+                        prompt=negative_prompt, prompt_2=negative_prompt_2,
+                        prompt_embeds=negative_prompt_embeds, pooled_prompt_embeds=negative_pooled_prompt_embeds,
+                        device=device, num_images_per_prompt=num_images_per_prompt,
+                        max_sequence_length=max_sequence_length,
+                    )
 
-            if (use_serial_cache and serial_mode in ("l1_l2", "l1_l2_l3")
-                    and negative_prompt == " " and negative_prompt_2 in (None, " ")
-                    and negative_prompt_embeds is None and negative_pooled_prompt_embeds is None):
-                bank = getattr(self, "_track_a_negative_bank", None)
-                if bank is None:
-                    bank = self._track_a_negative_bank = UniversalNegativeBank()
-                    self._sparseedit_condition_bank = bank.projection_cache
-                values, hit = bank.encode(
-                    (id(self.text_encoder), id(self.text_encoder_2), device, max_sequence_length, num_images_per_prompt),
-                    encode_negative,
-                )
-                session_witness["negative_text_hit"] = hit
-            else:
-                values = encode_negative()
-            negative_prompt_embeds, negative_pooled_prompt_embeds, negative_text_ids = values
+                if (use_serial_cache and serial_mode in ("l1_l2", "l1_l2_l3")
+                        and negative_prompt == " " and negative_prompt_2 in (None, " ")
+                        and negative_prompt_embeds is None and negative_pooled_prompt_embeds is None):
+                    bank = getattr(self, "_track_a_negative_bank", None)
+                    if bank is None:
+                        bank = self._track_a_negative_bank = UniversalNegativeBank()
+                        self._sparseedit_condition_bank = bank.projection_cache
+                    values, hit = bank.encode(
+                        (id(self.text_encoder), id(self.text_encoder_2), device, max_sequence_length, num_images_per_prompt),
+                        encode_negative,
+                    )
+                    session_witness["negative_text_hit"] = hit
+                else:
+                    values = encode_negative()
+                negative_prompt_embeds, negative_pooled_prompt_embeds, negative_text_ids = values
 
         # 2. Process images
         source_cache = cached_source = source_key = None
@@ -953,10 +986,24 @@ class FluxKontextPipeline(
             "encoding_wall_seconds": time.perf_counter() - encode_wall_started,
             "prepared_reference_latents": image_latents is not None,
         }
-        stage_denoise_started = time.perf_counter()
         if formal_memory:
             encode_peak = (torch.cuda.max_memory_allocated(device), torch.cuda.max_memory_reserved(device))
+        if ledger_memory:
+            torch.cuda.synchronize(device)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(device)
+            encoder_ledger = {
+                "mode": encoder_mode, "encoder_tensor_bytes": encoder_bytes,
+                "encoder_cuda_resident_during_denoise": encoder_mode == "resident",
+                "encoder_parameter_devices": {
+                    name: sorted({str(t.device) for t in getattr(self, name).parameters()})
+                    for name in ("text_encoder", "text_encoder_2")
+                },
+                "allocated_before_denoise_bytes": torch.cuda.memory_allocated(device),
+                "reserved_before_denoise_bytes": torch.cuda.memory_reserved(device),
+            }
         self._last_flux_acceleration_metadata = None
+        stage_denoise_started = time.perf_counter()
         with ledger if ledger is not None else nullcontext():
             latents = self.diffuse(
                 prompt_embeds=prompt_embeds,
@@ -979,6 +1026,12 @@ class FluxKontextPipeline(
                 callback_on_step_end_tensor_inputs=callback_on_step_end_tensor_inputs,
             )
         self._last_flux_stage_timings["denoise_wall_seconds"] = time.perf_counter() - stage_denoise_started
+        if ledger_memory:
+            torch.cuda.synchronize(device)
+            encoder_ledger.update(
+                peak_denoise_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                peak_denoise_reserved_bytes=torch.cuda.max_memory_reserved(device),
+            )
         if output_type == "latent":
             image = latents
         else:
@@ -1033,6 +1086,8 @@ class FluxKontextPipeline(
             metadata["pipeline_timing"] = dict(getattr(self, "_last_flux_stage_timings", {}) or {})
             if use_serial_cache:
                 metadata["track_a_session"] = {"mode": serial_mode, **session_witness}
+            if ledger_memory:
+                metadata["encoder_residency"] = encoder_ledger
             if formal_memory:
                 metadata["complete_request_peak_memory"] = {
                     "max_memory_allocated": max(encode_peak[0], torch.cuda.max_memory_allocated(device)),

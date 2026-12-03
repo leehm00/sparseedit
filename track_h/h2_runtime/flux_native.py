@@ -138,6 +138,8 @@ def validate_trace(trace, side, ratio):
 
 
 def request_options(arm, ratio=.2, trace_path=None, *, collect_trace=False, side=768, warmup_full_steps=None):
+    if arm == "encoder_disaggregated":
+        return request_options("full", ratio, trace_path, collect_trace=collect_trace, side=side)
     if arm == "semi_warmup_joint_cfg":
         if warmup_full_steps is None:
             raise ValueError("Semi-Warmup requires the frozen Track W cadence")
@@ -212,6 +214,7 @@ def verify_gpu(uuid, *, worker_active=False, allow_self=False):
 def native_worker(
     model_path, *, gpu_uuid, dense_graph=False, paper_budget=False, paper_joint=False,
     profile=False, route=False, session="off", cache_backend=None, cache_config=None, source_root=None,
+    encoder_residency="resident", stage_memory=False,
 ):
     """Keep the proven BF16, all-resident native worker on the inherited GPU."""
     verify_gpu(gpu_uuid, allow_self=True)
@@ -230,6 +233,8 @@ def native_worker(
         "SPARSEEDIT_TRACK_A_SESSION": session,
         "SPARSEEDIT_TRACK_A_DEVICE_LEDGER": str(int(profile)),
         "SPARSEEDIT_TRACK_A_FORMAL_MEMORY": "1",
+        "SPARSEEDIT_FLUX_ENCODER_RESIDENCY": encoder_residency,
+        "SPARSEEDIT_FLUX_STAGE_MEMORY": str(int(stage_memory)),
     }
     with patch.dict(os.environ, env):
         sys.path.insert(0, str(source))

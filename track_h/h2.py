@@ -20,11 +20,12 @@ from h4 import capture_features
 
 ARMS = flux.ARMS
 SEMI_ARM = "semi_warmup_joint_cfg"
+ENCODER_ARM = "encoder_disaggregated"
 SIDES = (768, 1024, 1536)
 
 
 def main_table_arms(config):
-    arms = tuple(arm for arm in ARMS if arm != "segmented_int8")
+    arms = (*[arm for arm in ARMS if arm != "segmented_int8"], ENCODER_ARM)
     cadence = config.get("warmup_full_steps")
     if cadence is None:
         return arms
@@ -147,14 +148,14 @@ def validate_execution(md, point, arm, trace, *, warmup_full_steps=None):
                      "the executed complete step changed the reference schedule")
     graph = config.get("graph")
     persistent_kv_bytes = summary.get("persistent_kv_bytes")
-    if arm in ("full", "joint_cfg", "segmented_int8", SEMI_ARM):
+    if arm in ("full", "joint_cfg", "segmented_int8", SEMI_ARM, ENCODER_ARM):
         branches = 2 if joint else 1
         _require(
             isinstance(graph, dict) and graph["graph_active"] and graph["fallback"] is False
             and graph["cfg_branches_per_replay"] == branches and graph["total_replays"] == 38 // branches,
             "expected actual sparse graph replays with the requested CFG branching",
         )
-        if persistent_kv_bytes is None and arm == "full":
+        if persistent_kv_bytes is None and arm in ("full", ENCODER_ARM):
             persistent_kv_bytes = (graph.get("template_reuse") or {}).get("pool", {}).get("unique_kv_bytes")
         _require(type(persistent_kv_bytes) is int and persistent_kv_bytes > 0,
                  "native graph run has no measured persistent KV bytes")
@@ -172,7 +173,7 @@ def validate_execution(md, point, arm, trace, *, warmup_full_steps=None):
         backends = set(summary["actual_backends"])
         _require({"int8_reference_storage", "triton_split_kv_online_int8"} <= backends,
                  "expected both packed INT8 reference storage and Triton split-KV attention")
-    elif arm in ("full", "joint_cfg", SEMI_ARM):
+    elif arm in ("full", "joint_cfg", SEMI_ARM, ENCODER_ARM):
         _require("int8_reference_storage" not in summary["actual_backends"], "expected BF16 reference storage")
     timing = md["timing"]
     intervals = timing["step_forward_device_seconds"]
@@ -266,6 +267,14 @@ def _run_cell(
             flux.write_json(steps_path, md["step_records"])
             row["step_records_sha256"] = flux.sha256(steps_path)
         evidence = validate_execution(md, point, run_arm, trace, warmup_full_steps=warmup_full_steps)
+        ledger = md.get("encoder_residency")
+        if run_arm == ENCODER_ARM:
+            _require(
+                ledger is not None and ledger.get("mode") == "pinned_host"
+                and not ledger.get("encoder_cuda_resident_during_denoise")
+                and all(devices == ["cpu"] for devices in ledger["encoder_parameter_devices"].values()),
+                "FLUX encoder stage did not release its weights before denoising",
+            )
         row.update(
             status="PASS", request_wall_s=result["request_wall_seconds"], memory=memory,
             worker_denoise_memory=md.get("memory"), pipeline_timing=md["pipeline_timing"],
@@ -273,7 +282,7 @@ def _run_cell(
             prepared_input_pixel_sha256=result["prepared_input_pixel_sha256"],
             gpu_before=result["gpu_before"], gpu_after=result["gpu_after"],
             output_png=png.name if png else None, output_sha256=flux.sha256(png) if png else None,
-            **evidence,
+            encoder_residency=ledger, **evidence,
         )
         if witness_output_digest:
             row["trace_witness_output_sha256"] = witness_output_digest
@@ -338,6 +347,23 @@ def _prepare_traces(flux_assets, point, root, model, gpu_uuid):
         raise
     except Exception as error:
         flux.write_json(witness_root / "worker_failure.json", _reason(error))
+    remaining = [case for case in point.cases if case["case_tag"] not in traces]
+    if remaining:
+        fallback = root / "pinned_encoder_trace_witness"
+        fallback.mkdir()
+        try:
+            with flux.native_worker(model, gpu_uuid=gpu_uuid, profile=True, encoder_residency="pinned_host",
+                                    stage_memory=True) as worker:
+                for case in remaining:
+                    tag = case["case_tag"]
+                    path = fallback / tag
+                    row = _run_cell(worker, flux_assets, path, point, case, "trace_witness", 0, witness_arm=ENCODER_ARM)
+                    if row["status"] == "PASS":
+                        traces[tag] = (path / "recorded_trace.json", row["output_sha256"], "native_pinned_encoder_full_v4")
+        except flux.GPUIsolationError:
+            raise
+        except Exception as error:
+            flux.write_json(fallback / "worker_failure.json", _reason(error))
     return traces
 
 
@@ -377,7 +403,11 @@ def _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid, *, cadence=
     eligible = [case for case in point.cases if arm == "fresh_dense" or case["case_tag"] in traces]
     try:
         if eligible:
-            with flux.native_worker(model, gpu_uuid=gpu_uuid, profile=point.partition == "calibration") as worker:
+            with flux.native_worker(
+                model, gpu_uuid=gpu_uuid, profile=point.partition == "calibration",
+                encoder_residency="pinned_host" if arm == ENCODER_ARM else "resident",
+                stage_memory=arm in ("full", ENCODER_ARM),
+            ) as worker:
                 for rep in range(point.repetitions):
                     order = eligible if rep == 0 else list(reversed(eligible))
                     first = order[0]
@@ -425,6 +455,42 @@ def _run_arm(flux_assets, point, root, arm, traces, model, gpu_uuid, *, cadence=
                 reason = terminal_error or {"failure_kind": "native_worker_incomplete", "error": "request did not run"}
             rows.append(_unavailable(root, point, case, arm, rep, reason=reason))
     return rows
+
+
+def encoder_residency_summary(rows):
+    """Measure stage-scoped memory on identical same-card trajectory cells."""
+    from collections import defaultdict
+
+    grouped = defaultdict(dict)
+    for row in rows:
+        if row["status"] == "PASS" and row["arm"] in ("full", ENCODER_ARM) and row.get("encoder_residency"):
+            key = row["partition"], row["height"], row["active_ratio"], row["case_tag"], row["repetition"]
+            group = grouped[key]
+            if row["arm"] in group:
+                raise ValueError("duplicate FLUX encoder residency comparison cell")
+            group[row["arm"]] = row
+    results = defaultdict(list)
+    for (partition, side, ratio, _, _), pair in grouped.items():
+        if set(pair) == {"full", ENCODER_ARM}:
+            label = f"partition/{partition}/{side}/k{round(ratio * 100):02d}"
+            results[label].append((pair["full"], pair[ENCODER_ARM]))
+    summary = {}
+    for label, pairs in results.items():
+        summary[label] = {
+            "pairs": len(pairs),
+            "same_pngs": sum(a["output_sha256"] == b["output_sha256"] for a, b in pairs),
+            "resident_wall_s": statistics.mean(a["request_wall_s"] for a, _ in pairs),
+            "disaggregated_wall_s": statistics.mean(b["request_wall_s"] for _, b in pairs),
+            **{
+                f"{kind}_savings_bytes": statistics.mean(
+                    a["encoder_residency"][f"peak_denoise_{kind}_bytes"] -
+                    b["encoder_residency"][f"peak_denoise_{kind}_bytes"]
+                    for a, b in pairs
+                )
+                for kind in ("allocated", "reserved")
+            },
+        }
+    return summary
 
 
 def paired_summary(rows):
@@ -556,6 +622,7 @@ def _run(config_path, output):
         "separate_costs": ["model loading", "input resize", "warmup", "trace collection", "PNG writing", "CPU metrics"],
         "dtype": "bfloat16", "batch_size": 1, "steps": 28, "warmup_steps": 8, "refresh_step_index": 23,
         "int8_role": "optional reference KV capacity variant, serial CFG",
+        "encoder_disaggregation": "paired Full-v4 vs pinned host text encoders during denoising",
         "include_int8_tradeoff": include_int8, "warmup_full_steps": cadence,
         "standalone_int8_capacity": "1536px cases missing a serial Full-v4 matched trace use INT8's own selector",
         "joint_cfg": "Track A budget policy at K <= 921, explicit B2 request at larger K",
@@ -610,6 +677,11 @@ def _run(config_path, output):
     expected = sum(len(point.cases) * point.repetitions * len(main_arms) for point in points)
     flux.write_json(output / "native_records.json", rows)
     summary = paired_summary(rows)
+    residency = encoder_residency_summary(rows)
+    flux.write_json(output / "encoder_memory_comparison.json", residency)
+    parity_pass = bool(residency) and all(row["same_pngs"] == row["pairs"] for row in residency.values())
+    expected_residency_pairs = sum(len(point.cases) * point.repetitions for point in points)
+    parity_pass = parity_pass and sum(row["pairs"] for row in residency.values()) == expected_residency_pairs
     flux.write_json(output / "paired_summary.json", summary)
     trace_matches = [row["trace_png_match"] for row in rows
                      if row["arm"] == "full" and row.get("trace_png_match") is not None]
@@ -626,7 +698,8 @@ def _run(config_path, output):
         if row["status"] == "PASS" and row["active_ratio"] == .2 and row["partition"] == summary["partition"]
     ]
     return {
-        "status": "PASS" if successes == expected else "PARTIAL" if successes else "FAIL",
+        "status": "PASS" if successes == expected and parity_pass else "PARTIAL" if successes else "FAIL",
+        "encoder_memory_comparison": "encoder_memory_comparison.json", "encoder_exact_png_parity": parity_pass,
         "native_execution": bool(successes or any(r["status"] == "PASS" for r in standalone)), "gpu_uuid": gpu_uuid,
         "expected_requests": expected, "completed_requests": successes,
         "unavailable_or_failed_requests": expected - successes, "requests": requests,
