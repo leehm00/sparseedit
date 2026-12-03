@@ -38,20 +38,24 @@ class Point:
         return f"{self.partition}/{self.side}/k{round(self.ratio * 100):02d}"
 
 
-def experiment_points(bundle, run_mode, representative_sources):
+def experiment_points(bundle, run_mode, representative_sources, sides=SIDES):
     if run_mode not in ("cal3", "formal"):
         raise ValueError("run_mode must be cal3 or formal")
     if type(representative_sources) is not int or representative_sources not in (24, 48):
         raise ValueError("representative_sources must be 24 or 48")
+    if not isinstance(sides, (list, tuple)) or not sides or any(side not in SIDES for side in sides):
+        raise ValueError("select a supported FLUX resolution")
+    if len(sides) != len(set(sides)):
+        raise ValueError("FLUX resolutions must be distinct")
     cohort = bundle["cases"]
     points = [
         Point(side, ratio, "calibration", tuple(cohort["calibration"]), 1)
-        for side in SIDES for ratio in CAL3_RATIOS
+        for side in sides for ratio in CAL3_RATIOS
     ]
     if run_mode == "formal":
         cases = tuple(cohort["test"][:representative_sources])
         repetitions = 2 if representative_sources == 48 else 1
-        points.extend(Point(side, .2, "formal", cases, repetitions) for side in SIDES)
+        points.extend(Point(side, .2, "formal", cases, repetitions) for side in sides)
     return points
 
 
@@ -498,7 +502,7 @@ def _run(config_path, output):
     flux_assets = assets / "flux"
     bundle = flux.load_bundle(flux_assets)
     representative_sources = config.get("representative_sources", 24)
-    points = experiment_points(bundle, config["run_mode"], representative_sources)
+    points = experiment_points(bundle, config["run_mode"], representative_sources, config.get("h2_sides", SIDES))
     model = Path(config["models"]["flux"])
     print("Verifying FLUX checkpoint components", flush=True)
     model_hashes = flux.verify_model(model, bundle)

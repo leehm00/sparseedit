@@ -71,12 +71,18 @@ def candidate_uuids(inventory, env):
             if uuid in allowed and re.search(r"\bH20\b", model) and mig in ("Disabled", "[N/A]", "N/A")]
 
 
-def available_uuids():
+def available_devices():
     inventory = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=index,uuid,name,pci.bus_id,mig.mode.current", "--format=csv,noheader"],
         text=True,
     )
-    return candidate_uuids(inventory, os.environ)
+    eligible = set(candidate_uuids(inventory, os.environ))
+    return {int(index): uuid for index, uuid, *_ in csv.reader(inventory.splitlines(), skipinitialspace=True)
+            if uuid in eligible}
+
+
+def available_uuids():
+    return [uuid for _, uuid in sorted(available_devices().items())]
 
 
 def environment():

@@ -1,6 +1,6 @@
 # SparseEdit Track H 内网运行
 
-本入口在一张完整 H20 或 H200 上按 H1、H2、H3、H4 的顺序运行。推理采用 `batch=1` 串行请求，按物理 GPU UUID 校验型号和进程，并在阶段执行期间持有 UUID flock。阶段收据记录同步请求墙钟、源码和素材标识、动作轨迹和输出 PNG。图像配对质量在回传端计算。
+本入口支持在单张 H20 或 H200 上跑完整 Track H，也支持在指定的多张 H20 上分配独立比较组。每张卡采用 `batch=1` 串行请求，按物理 GPU UUID 校验型号和进程，并在阶段执行期间持有 UUID flock。阶段收据记录同步请求墙钟、源码和素材标识、动作轨迹和输出 PNG。图像配对质量在回传端计算。
 
 ## 在 h20-server 启动
 
@@ -23,6 +23,16 @@ bash track_h/run_h20.sh
 | LongCat-Image-Edit | `/data7/homie/models/LongCat-Image-Edit` | `--longcat-model` |
 
 历史 H20 运行环境使用 Torch `2.11.0+cu129` 和 vLLM `0.26.0+cu129`。Qwen 与 LongCat 还需冻结的 Diffusers `0.38.0` 和 Transformers `5.5.3` 接口。各阶段检查所用模型的本地权重哈希。
+
+## 指定多张 H20
+
+```bash
+bash track_h/run_h20.sh --gpus 4,5,6,7
+```
+
+`-gpus` 是同一参数的别名。列表填写 `nvidia-smi -L` 的物理卡号。用单个卡号可指定完整单卡运行。多卡模式按 FLUX 768、1024、1536px、Qwen 1024px 和 LongCat 1024px 分配至多五个比较组。每个组的配对配置、源图和重复轮次均在同一个 UUID 上执行。FLUX 的 H2 校准、H3 样本外请求和 H4 拟合按分辨率在组内完成。Qwen 的 H1 和 H3 保留同卡复用。不同卡可以同时运行各自的组。
+
+可追加 `--dry-run` 查看分配计划，或用 `--run-mode cal3` 跑短轮。正式启动会核对指定卡号、UUID 和当前可见分配。某张卡忙碌或无法取得锁时，其比较组会生成失败收据，其他卡继续。最终 `report.md` 汇总卡号、UUID、阶段状态和运行时长，并链接到各组的同步请求计时。一次回传整个 `*_receipts.tar.gz` 和对应校验文件。做严格同一物理卡的跨分辨率或跨模型比较时，传入一个卡号。
 
 ## 在其他 Hopper 主机指定运行参数
 

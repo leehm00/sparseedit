@@ -1,6 +1,6 @@
 # SparseEdit H200 可行性实验
 
-在 `h20-server` 克隆本分支后，从仓库根目录运行 `bash track_h/run_h20.sh` 即可启动 Track H 串行实验。环境、数据和回传文件见 [Track H 内网运行](track_h/README.md)。
+在 `h20-server` 克隆本分支后，从仓库根目录运行 `bash track_h/run_h20.sh` 即可启动 Track H。可加 `--gpus 4,5,6,7` 将独立比较组分配到指定物理卡。环境、数据和回传文件见 [Track H 内网运行](track_h/README.md)。
 
 本仓库提供 SparseEdit 在单张 NVIDIA H200 上的一次性实验入口。运行清单覆盖三模型原生吞吐、FLUX 数值隔离与配对吞吐、并发扩展、容量、模板、服务路径和正式单请求矩阵。各阶段独立留存原始收据、PNG、时间线与日志。FLUX F2 的判定用于解释该路径的并发证据。
 

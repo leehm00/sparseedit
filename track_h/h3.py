@@ -200,6 +200,8 @@ class Run:
         from track_h_qwen.contracts import PROTOCOL, inventory, model_identity
 
         mode, uuid = config["run_mode"], config["gpu_uuid"]
+        selected = panels(config.get("h3_panel"))
+        self.receipt["panels"] = selected
         if mode not in ("cal3", "formal"):
             raise ValueError("H3 requires cal3 or formal run_mode")
         if not UUID_PATTERN.fullmatch(uuid) or os.environ.get("CUDA_VISIBLE_DEVICES") != uuid:
@@ -221,12 +223,14 @@ class Run:
         ]
         cases = {"flux": flux_cases, "longcat": longcat_cases, "qwen": qwen_cases}
         validate_cohorts(mode, cases)
-        qwen_identity = model_identity(Path(models["qwen"]), assets / "h1")
-        self.receipt["model_bindings"] = {
-            "flux": verify_model(Path(models["flux"]), flux_bundle),
-            "longcat": longcat.verify_model(Path(models["longcat"]), longcat_bundle),
-            "qwen": qwen_identity,
-        }
+        bindings = self.receipt["model_bindings"] = {}
+        requested_models = {panel["model"] for panel in selected}
+        if "flux" in requested_models:
+            bindings["flux"] = verify_model(Path(models["flux"]), flux_bundle)
+        if "longcat" in requested_models:
+            bindings["longcat"] = longcat.verify_model(Path(models["longcat"]), longcat_bundle)
+        if "qwen" in requested_models:
+            bindings["qwen"] = model_identity(Path(models["qwen"]), assets / "h1")
         self.receipt["model_sha256"] = {
             model: json_sha(value) if model != "qwen" else value["runtime_file_sha256"]
             for model, value in self.receipt["model_bindings"].items()
@@ -242,16 +246,19 @@ class Run:
         self.receipt["input_sha256"] = {
             name: {case["case_tag"]: case["input_sha256"] for case in values} for name, values in cases.items()
         }
-        selected = self.receipt["panels"]
         for entry in selected:
             entry["scheduled_requests"] = sum(len(rows) for _, rows in groups(entry, cases[entry["model"]], mode))
         self.receipt["coverage_gaps"] = [
             {"model": panel["model"], "resolution": panel["resolution"], "arm": arm, "reason": reason}
             for panel in selected for arm, reason in panel["gaps"].items()
         ]
-        self.run_flux(config, selected[:2], flux_cases)
-        self.run_longcat(config, selected[2], longcat_cases, longcat_bundle)
-        self.run_qwen(config, selected[3], qwen_cases, qwen_identity)
+        if "flux" in requested_models:
+            self.run_flux(config, [panel for panel in selected if panel["model"] == "flux"], flux_cases)
+        for panel in selected:
+            if panel["model"] == "longcat":
+                self.run_longcat(config, panel, longcat_cases, longcat_bundle)
+            elif panel["model"] == "qwen":
+                self.run_qwen(config, panel, qwen_cases, bindings["qwen"])
         expected = sum(panel["scheduled_requests"] for panel in selected)
         observed = self.receipt["requests"]
         if len(observed) != expected or len({

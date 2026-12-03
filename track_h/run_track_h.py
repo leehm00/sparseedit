@@ -3,7 +3,8 @@
 """Single-command serial Hopper evaluation and result archive."""
 
 import argparse
-from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 import csv
 from datetime import datetime, timezone
 import fcntl
@@ -11,14 +12,18 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 from statistics import mean
 import subprocess
 import sys
+from threading import Event
+from time import perf_counter
 import traceback
 
 import h20
 from h20_assets import pinned_assets
+from h20_workloads import assign_workloads, parse_indices
 from hopper_io import seal_result, sha, verified_assets, write
 
 ROOT = Path(__file__).resolve().parent
@@ -194,10 +199,163 @@ def progress(output, receipt):
     temp.replace(output / "session_progress.json")
 
 
+def run_child(argv, log, env, cancelled):
+    options = dict(cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+    if cancelled is None:
+        return subprocess.run(argv, **options).returncode
+    with subprocess.Popen(argv, start_new_session=True, **options) as child:
+        while child.poll() is None:
+            if cancelled.wait(0.25):
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(child.pid, sig)
+                        child.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        continue
+                    except ProcessLookupError:
+                        pass
+                    break
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                raise KeyboardInterrupt
+        return child.returncode
+
+
+def run_stages(args, models, assets, output, receipt, selection=None, cancelled=None):
+    with admit_gpu(receipt["gpu_uuid"], args.h20) as (uuid, before, under):
+        receipt.update(gpu_uuid=uuid, before_lock=before, under_lock=under)
+        print(f"GPU {uuid} {under.get('model', '')} {output}", flush=True)
+        if args.h20 and any(stage != "H4" for stage in receipt["stages"]):
+            receipt["cuda_preflight"] = h20.cuda_probe(uuid, output / "h20_preflight.log")
+        config = dict(models=models, gpu_uuid=uuid, assets=str(assets),
+                      prior_results=str(output), run_mode=args.run_mode,
+                      representative_sources=args.representative_sources)
+        if selection:
+            config.update(selection)
+        if args.h20:
+            config["attention_backend"] = h20.ATTENTION_BACKEND
+        config_path = output / "run_config.json"
+        write(config_path, config)
+        progress(output, receipt)
+        for stage in receipt["stages"]:
+            if cancelled is not None and cancelled.is_set():
+                raise KeyboardInterrupt
+            dest = output / stage
+            runner = ROOT / (stage.lower() + ".py")
+            if not runner.is_file():
+                receipt["stages"][stage] = {"status": "BLOCKED", "reason": "stage runner missing"}
+                progress(output, receipt)
+                continue
+            write(output / f"{stage}_device.json", check_device(uuid))
+            receipt["stages"][stage] = {"status": "RUNNING"}
+            progress(output, receipt)
+            print(f"START {stage} {output / (stage + '.log')}", flush=True)
+            python = (args.qwen_python or sys.executable) if stage == "H1" else sys.executable
+            env = {**os.environ, "CUDA_VISIBLE_DEVICES": uuid if stage != "H4" else "",
+                   "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
+                   "TRANSFORMERS_OFFLINE": "1", "SPARSEEDIT_SINGLE_REQUEST": "1"}
+            if args.h20:
+                env["DIFFUSION_ATTENTION_BACKEND"] = h20.ATTENTION_BACKEND
+            with (output / f"{stage}.log").open("x") as log:
+                rc = run_child([str(python), "-u", str(runner), "--config", str(config_path), "--output", str(dest)],
+                               log, env, cancelled)
+            receipt["stages"][stage] = stage_result(stage, dest, rc)
+            progress(output, receipt)
+            print(f"END {stage} {receipt['stages'][stage]['status']} {dest}", flush=True)
+        receipt["after_stages"] = check_device(uuid)
+    outcomes = [record["status"] for record in receipt["stages"].values()]
+    receipt["status"] = "PASS" if all(status == "PASS" for status in outcomes) else "PARTIAL"
+
+
+def finish_stages(receipt):
+    for state in receipt["stages"].values():
+        if state["status"] == "RUNNING":
+            state["status"] = "INTERRUPTED" if receipt["status"] == "INTERRUPTED" else "FAIL"
+        elif state["status"] == "PENDING":
+            state["status"] = "BLOCKED"
+    receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
+
+
+def run_workloads(args, models, assets, output, receipt, assignments, devices):
+    records = receipt["workloads"]
+    cancelled = Event()
+    for index, workloads in assignments.items():
+        for workload in workloads:
+            records[workload.name] = dict(
+                phase="Track_H_workload", status="PENDING", physical_index=index, gpu_uuid=devices[index],
+                batch_size=1, run_mode=args.run_mode, selection=workload.config,
+                stages={stage: {"status": "PENDING"} for stage in workload.stages},
+            )
+    plan = {name: {"physical_index": row["physical_index"], "gpu_uuid": row["gpu_uuid"],
+                   "stages": list(row["stages"])} for name, row in records.items()}
+    write(output / "workload_plan.json", plan)
+
+    def run_on_one_gpu(workloads):
+        for workload in workloads:
+            dest = output / "workloads" / workload.name
+            dest.mkdir(parents=True)
+            record = records[workload.name]
+            record.update(status="FAIL", started_utc=datetime.now(timezone.utc).isoformat())
+            started = perf_counter()
+            try:
+                if cancelled.is_set():
+                    raise KeyboardInterrupt
+                run_stages(args, models, assets, dest, record, workload.config, cancelled)
+            except KeyboardInterrupt:
+                record.update(status="INTERRUPTED", error="Interrupted by operator")
+            except Exception:
+                record["error"] = traceback.format_exc()
+                print(record["error"], file=sys.stderr, flush=True)
+            finally:
+                record["wall_seconds"] = perf_counter() - started
+                finish_stages(record)
+                progress(dest, record)
+                report(dest, record)
+                write(dest / "completion.json", record)
+
+    def cancel_on_termination(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, cancel_on_termination)
+    try:
+        with ThreadPoolExecutor(max_workers=len(assignments)) as pool:
+            try:
+                jobs = [pool.submit(run_on_one_gpu, workloads) for workloads in assignments.values()]
+                for job in jobs:
+                    job.result()
+            except BaseException:
+                cancelled.set()
+                raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    outcomes = {record["status"] for record in records.values()}
+    receipt["status"] = "PASS" if outcomes == {"PASS"} else "FAIL" if outcomes == {"FAIL"} else "PARTIAL"
+
+
+def write_workload_report(output, receipt):
+    lines = ["# SparseEdit Track H 多卡实验结果", "", f"总状态 **{receipt['status']}**", "",
+             "| 项目 | 物理卡 | GPU UUID | 状态 | 阶段 | 时长（s） |",
+             "|---|---:|---|---|---|---:|"]
+    for name, row in receipt["workloads"].items():
+        states = ", ".join(f"{stage} {state['status']}" for stage, state in row["stages"].items())
+        link = f"[{name}](workloads/{name}/report.md)" if (output / "workloads" / name / "report.md").is_file() else name
+        lines.append(f"| {link} | {row['physical_index']} | {row['gpu_uuid']} | {row['status']} | {states} | "
+                     f"{row.get('wall_seconds', 0):.1f} |")
+    if receipt.get("unused_physical_indices"):
+        indices = ", ".join(map(str, receipt["unused_physical_indices"]))
+        lines += ["", f"本次可分配的比较组已全部分配，物理卡 {indices} 空闲于本次运行。"]
+    lines += ["", "每组报告含同步请求墙钟和实际覆盖。分配到不同物理卡的组保留各自的计时与校准结果。"]
+    if receipt.get("error"):
+        lines += ["", "## 启动或执行错误", "", "```text", receipt["error"].rstrip(), "```"]
+    (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--h20", action="store_true", help="use the historical H20 server profile")
-    p.add_argument("--gpu-uuid")
+    gpu = p.add_mutually_exclusive_group()
+    gpu.add_argument("--gpu-uuid")
+    gpu.add_argument("-gpus", "--gpus", help="H20 physical indices, comma-separated")
     p.add_argument("--assets", type=Path)
     p.add_argument("--gedit", type=Path, default=h20.GEDIT, help="GEdit-Bench snapshot for --h20")
     p.add_argument("--output", type=Path)
@@ -210,6 +368,19 @@ def main(argv=None):
     p.add_argument("--qwen-python", type=Path)
     args = p.parse_args(argv)
     stages = selected_stages(args.stages)
+    indices = ()
+    assignments = {}
+    if args.gpus is not None:
+        if not args.h20:
+            p.error("--gpus requires the H20 profile")
+        try:
+            indices = parse_indices(args.gpus)
+        except ValueError as exc:
+            p.error(str(exc))
+        if len(indices) > 1:
+            assignments = assign_workloads(indices, stages)
+            if not assignments:
+                p.error("multiple GPUs require at least one of H1, H2 or H3")
     defaults = h20.MODELS if args.h20 else DEFAULT_MODELS
     models = {name: str(Path(getattr(args, f"{name}_model") or default).resolve())
               for name, default in defaults.items()}
@@ -227,6 +398,11 @@ def main(argv=None):
                 plan.update(profile="h20", model_paths=models, planned_output=str(args.output),
                             asset_origin=identity.get("origin", str(args.assets)),
                             asset_manifest_sha256=identity.get("manifest_sha256"), **h20.environment())
+            if indices:
+                plan["physical_gpu_indices"] = indices
+            if assignments:
+                plan["workloads"] = {index: {work.name: list(work.stages) for work in items}
+                                     for index, items in assignments.items()}
             print(json.dumps(plan, indent=2))
         return 0
     if not args.h20 and (not args.gpu_uuid or args.output is None):
@@ -245,65 +421,40 @@ def main(argv=None):
         started_utc=datetime.now(timezone.utc).isoformat(), stages={s: {"status": "PENDING"} for s in stages},
         source_sha256=code, git_commit=version.stdout.strip() if version.returncode == 0 else None,
     )
+    if assignments:
+        receipt.pop("stages")
+        receipt["workloads"] = {}
+    if indices:
+        receipt["requested_physical_indices"] = indices
     try:
         if args.h20:
             receipt.update(profile="h20", environment=h20.environment())
         with open_assets(args, output.parent) as (assets, identity):
             receipt["inputs"] = identity
-            with admit_gpu(args.gpu_uuid, args.h20) as (uuid, before, under):
-                receipt.update(gpu_uuid=uuid, before_lock=before, under_lock=under)
-                print(f"GPU {uuid} {under.get('model', '')}", flush=True)
-                if args.h20 and any(stage != "H4" for stage in stages):
-                    receipt["cuda_preflight"] = h20.cuda_probe(uuid, output / "h20_preflight.log")
-                config = dict(models=models, gpu_uuid=uuid, assets=str(assets),
-                              prior_results=str(output), run_mode=args.run_mode,
-                              representative_sources=args.representative_sources)
-                if args.h20:
-                    config["attention_backend"] = h20.ATTENTION_BACKEND
-                write(output / "run_config.json", config)
-                progress(output, receipt)
-                for stage in stages:
-                    dest = output / stage
-                    runner = ROOT / (stage.lower() + ".py")
-                    if not runner.is_file():
-                        receipt["stages"][stage] = {"status": "BLOCKED", "reason": "stage runner missing"}
-                        progress(output, receipt)
-                        continue
-                    witness = check_device(uuid)
-                    write(output / f"{stage}_device.json", witness)
-                    receipt["stages"][stage] = {"status": "RUNNING"}
-                    progress(output, receipt)
-                    print(f"START {stage} {output / (stage + '.log')}", flush=True)
-                    python = (args.qwen_python or sys.executable) if stage == "H1" else sys.executable
-                    env = {**os.environ, "CUDA_VISIBLE_DEVICES": uuid if stage != "H4" else "",
-                           "PYTHONDONTWRITEBYTECODE": "1", "HF_HUB_OFFLINE": "1",
-                           "TRANSFORMERS_OFFLINE": "1", "SPARSEEDIT_SINGLE_REQUEST": "1"}
-                    if args.h20:
-                        env["DIFFUSION_ATTENTION_BACKEND"] = h20.ATTENTION_BACKEND
-                    with (output / f"{stage}.log").open("x") as log:
-                        child = subprocess.run([str(python), "-u", str(runner), "--config",
-                                                str(output / "run_config.json"), "--output", str(dest)],
-                                               cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
-                    receipt["stages"][stage] = stage_result(stage, dest, child.returncode)
-                    progress(output, receipt)
-                    print(f"END {stage} {receipt['stages'][stage]['status']}", flush=True)
-                receipt["after_stages"] = check_device(uuid)
-        outcomes = [item["status"] for item in receipt["stages"].values()]
-        receipt["status"] = "PASS" if all(s == "PASS" for s in outcomes) else "PARTIAL"
+            devices = h20.available_devices() if indices else {}
+            missing = [index for index in indices if index not in devices]
+            if missing:
+                raise ValueError(f"Physical GPU indices outside the visible full H20 allocation: {missing}")
+            if assignments:
+                receipt["unused_physical_indices"] = [index for index in indices if index not in assignments]
+                run_workloads(args, models, assets, output, receipt, assignments, devices)
+            else:
+                if indices:
+                    receipt["gpu_uuid"] = devices[indices[0]]
+                run_stages(args, models, assets, output, receipt)
     except KeyboardInterrupt:
         receipt.update(status="INTERRUPTED", error="Interrupted by operator")
     except Exception:
         receipt["error"] = traceback.format_exc()
         print(receipt["error"], file=sys.stderr, flush=True)
     finally:
-        for state in receipt["stages"].values():
-            if state["status"] == "RUNNING":
-                state["status"] = "INTERRUPTED" if receipt["status"] == "INTERRUPTED" else "FAIL"
-            elif state["status"] == "PENDING":
-                state["status"] = "BLOCKED"
-        receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
-        progress(output, receipt)
-        report(output, receipt)
+        if assignments:
+            receipt["finished_utc"] = datetime.now(timezone.utc).isoformat()
+            write_workload_report(output, receipt)
+        else:
+            finish_stages(receipt)
+            progress(output, receipt)
+            report(output, receipt)
         archive, checksum = seal_result(output, receipt)
         print(f"{receipt['status']}\n{output / 'report.md'}\n{archive}\n{checksum}", flush=True)
     return {"PASS": 0, "PARTIAL": 2, "INTERRUPTED": 130}.get(receipt["status"], 1)

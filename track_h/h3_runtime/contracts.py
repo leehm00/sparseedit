@@ -12,7 +12,7 @@ ARM_NAMES = (
 FIXED20 = "sparseedit_fixed20_online_selector"
 
 
-def panels():
+def panels(selection=None):
     no_spot = {"spotedit": "the available native FLUX SpotEdit implements CFG1, while H3 uses two branches at CFG4"}
     shape_bound = dict.fromkeys(ARM_NAMES[-3:], "the frozen FLUX W8 router and online controller use 2304+2304 tokens")
     no_acceleration = dict.fromkeys(
@@ -32,11 +32,15 @@ def panels():
             "dense_graph": "H1 admits sparse transformer graphs only",
         }, [FIXED20]),
     ]
-    return [
+    selected = [
         {"model": model, "resolution": side, "arms": [arm for arm in ARM_NAMES if arm not in gaps],
          "gaps": gaps, "supplemental": supplementary}
         for model, side, gaps, supplementary in definitions
+        if selection is None or selection == f"{model}-{side}"
     ]
+    if not selected:
+        raise ValueError(f"unsupported H3 panel {selection!r}")
+    return selected
 
 
 def groups(panel, cases, mode):
