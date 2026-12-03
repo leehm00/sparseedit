@@ -1,0 +1,146 @@
+[
+  {
+    "case_id": "background_change_e88625bb04f622bf73a13e76e47c405b",
+    "image": "calibration/0286b25427eed9c5f39814d57f2cb9090ba8eb97ccabd2070e3fe552fcd089ee.png",
+    "prompt": "Adjust the background to a city.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "color_alter_eeab5f9b2f3a62deb674c7bc6af021fb",
+    "image": "calibration/186847ffa0819c35e7562215fcb6fed6832e52803d1ce37d52fe249df568143e.png",
+    "prompt": "Change the car body color to gray.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "material_alter_a1e647285bd94edb240a412737354b02",
+    "image": "calibration/7860de0f2aeb8db2f2afc9c93e981a4477219aa60d30b6da9adf59e137e138c1.png",
+    "prompt": "Construct the elephant from bricks.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "motion_change_06ec0c598cbbc8c9490395a98b88adac",
+    "image": "calibration/5cac070151af5994004e82402f1a5053ad3e6358c65e9609531eb06dbd760ef6.png",
+    "prompt": "change the action of cat to sleeping",
+    "split": "calibration"
+  },
+  {
+    "case_id": "ps_human_de1c094bc7a28f273e560bacef9c2a5e",
+    "image": "calibration/0c367a25a7bf76d8b6cdacadc935e2c0b5a8b67999eae483ec98de7c46dba7c0.png",
+    "prompt": "Make her skin a bit darker, like after a sunbath",
+    "split": "calibration"
+  },
+  {
+    "case_id": "style_change_9cf1146672c2b9e1d4ce37b9dbb3fbda",
+    "image": "calibration/02bf642f30d78c9aff28bd3c5c7ad2cd6deada3807a2b3279024154876394b7d.png",
+    "prompt": "Modify it into an Impressionist oil painting.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "subject_add_8a116404e2af4eb50871e06263c518b0",
+    "image": "calibration/de7fea6a97fdaf9b268ef45569569978a153ffc108ae32b3dcdc299664a484de.png",
+    "prompt": "add a bookshelf in the corner",
+    "split": "calibration"
+  },
+  {
+    "case_id": "subject_remove_56b9020b542342972a3a796ee802ca95",
+    "image": "calibration/af0737d52e215d336110824b00dc883756059c651b20faa5c4d158f34229aaa3.png",
+    "prompt": "Remove the phone from the person’s hand.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "subject_replace_bc8d567ee91ca1521adaa8d4a486851f",
+    "image": "calibration/1ce412253819da91e06d44b2088a36dd0229b80613245e0c035a0d2798737291.png",
+    "prompt": "Replace the face in the picture with a blonde beauty.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "text_change_3bba48b36d85fb45365ee57c188b71ea",
+    "image": "calibration/36d88a22923c8fe67c2ff6e12999ba59335ae8641af464922d2603b7890e2c45.png",
+    "prompt": "Replace the text 'CS' with 'VALO' and replace 'GO' with 'RANT'",
+    "split": "calibration"
+  },
+  {
+    "case_id": "tone_transfer_8907d6eacd7b91ee4cf8a157802a53a5",
+    "image": "calibration/e17e4ec0c5ae92d52f363842807e2dd2d4394bf4910cb97ddf1c2aecca7da791.png",
+    "prompt": "Colorize this photo without altering the facial structure.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "background_change_f17eaba1650c7320694dd8a5493361b8",
+    "image": "calibration/7d1900224a43720143afcf11f5ee865cece57c83797218b2ccccf3f292d560a9.png",
+    "prompt": "Adjust the background to a glass wall.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "color_alter_41fbe7550d337d07d030b308f2099d1f",
+    "image": "calibration/6776ef600b28fef9dc681262b60d662aaac99f418bbdc137d190c91e3eb5c83d.png",
+    "prompt": "alter the color of doughnut to silver",
+    "split": "calibration"
+  },
+  {
+    "case_id": "material_alter_73875335f42e4154ece47b4a4fafd83e",
+    "image": "calibration/c7369dbfc5ff2601f0ef126afcb22c66f5d7dbc9ef89b524b00e1960697fe993.png",
+    "prompt": "Swap the background plants for woven rattan.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "motion_change_715a72723f1a797640c35a4c7a4f8f51",
+    "image": "calibration/02cc6a73057090ae1e4373c70e0d58505979cf3d35cb27f673e913456f4c6daf.png",
+    "prompt": "Change the person’s expression to one of distress.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "ps_human_0d2a9e9966354dc8039aeee974c767c2",
+    "image": "calibration/866df788eab257012f758582a55bd0eae712506c4760c47a4ff4ef645c196df2.png",
+    "prompt": "Make him look stronger",
+    "split": "calibration"
+  },
+  {
+    "case_id": "style_change_1484ee9ef9a7f142aff7856a0edb276b",
+    "image": "calibration/059044e01d653495ec9ee8736f3f2eae397e458b6960056db03274c251d11f5c.png",
+    "prompt": "Present the brushstroke characteristics of digital painting.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "subject_add_815fc87e5633ec77855c468746d08773",
+    "image": "calibration/715da0f6cc183659629860fb696104c1f7c2bf8112bb431175bb54d9238644f9.png",
+    "prompt": "Add a lit green desk lamp to the image.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "subject_remove_dd328e27b6f2b6871f6be99c414717a9",
+    "image": "calibration/05dc59faed77fb99c642dca37ba530c479c8631ca618716bbf17b19fc28d15cf.png",
+    "prompt": "delete the broccoli",
+    "split": "calibration"
+  },
+  {
+    "case_id": "subject_replace_a88fd018f656ea701330c3fc14c1e8d0",
+    "image": "calibration/c95f5128b7bbc4bdc2493122a4386da22b8e04a696447685b648ccd1cc7384ac.png",
+    "prompt": "Replace the bus with an ambulance.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "text_change_b485856ffb2107eaf50b4b437dacbea3",
+    "image": "calibration/94de2818a67191a4af8ff0f958f17f6a8429c00aa4c38cfe4ea9d22ed02fce14.png",
+    "prompt": "Change \"探寻\" to  \"找到\"",
+    "split": "calibration"
+  },
+  {
+    "case_id": "tone_transfer_8168e81061f790fb34c9f4c81ed34d90",
+    "image": "calibration/e8ccfb8df1462dbf03e9663c68aed2b6c2d61300df567e39bd979022ac670ce3.png",
+    "prompt": "Apply an HDR filter to brighten the image.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "background_change_2c1d322cb7c60b1de8d0a17cc97b7c1b",
+    "image": "calibration/fe438ace73fd0230f6db29d28d50fbdcf62837f9805c48f2ac8bd88da5af0fdd.png",
+    "prompt": "Please generate an ID photo of me based on this picture.",
+    "split": "calibration"
+  },
+  {
+    "case_id": "color_alter_d0f17abfafec6172c241aa7ef30278a0",
+    "image": "calibration/9c50109beaad76acf9e42452b0b207b6c4dec2c2b64b0c5f24a3f21d250e78a0.png",
+    "prompt": "Change the bed curtain color to dark gray.",
+    "split": "calibration"
+  }
+]

@@ -2,30 +2,43 @@
 
 本入口在一张完整 H20 或 H200 上按 H1、H2、H3、H4 的顺序运行。推理采用 `batch=1` 串行请求，按物理 GPU UUID 校验型号和进程，并在阶段执行期间持有 UUID flock。阶段收据记录同步请求墙钟、源码和素材标识、动作轨迹和输出 PNG。图像配对质量在回传端计算。
 
-## 拉取和运行
+## 在 h20-server 启动
 
 ```bash
-git clone --branch track-h-serial-v2 https://github.com/leehm00/sparseedit.git /mnt/sda1/experiments/sparseedit-track-h
+git clone --branch track-h-serial-v2 https://github.com/leehm00/sparseedit.git "$HOME/sparseedit-track-h"
+cd "$HOME/sparseedit-track-h"
+bash track_h/run_h20.sh
 ```
 
-把另交的 `track_h_assets_v2.tar.gz` 和同名 `.sha256` 文件放在同一目录。运行器自动核对压缩包和包内每个素材哈希，再在临时目录解包。内网机需已备好冻结 Python 环境及本地模型权重。
+启动器使用历史 Oracle 解释器 `/home/hongmin/miniconda3/envs/oracle/bin/python`、`/data7/homie/models` 下的三个模型，以及 `DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA`。它在 `/data7/homie/data/flux/results/flux-kontext/sparseedit-track-h/` 中为每次运行创建唯一目录。整轮使用同一张空闲的完整 H20。启动器按物理 UUID 检查当前分配、MIG 和计算进程，持有 UUID flock 后再次检查，并在模型加载前运行 BF16 SDPA 探针。探针及环境版本写入运行目录。环境中已有的 CUDA UUID 掩码会缩小可选范围。CUDA 数字掩码需有明确的 `CUDA_DEVICE_ORDER=PCI_BUS_ID` 对应关系。
+
+默认从 `/data7/homie/datasets/GEdit-Bench` 的 Hugging Face Arrow 快照重建 54 张冻结 PNG，依赖 Oracle 环境中的 `datasets`、PyArrow 和 Pillow。运行器核对数据行的 key 以及所有 213 个素材文件的原始 SHA-256。Git 分支携带冻结清单、协议和回放轨迹。已有 `track_h_assets_v2.tar.gz` 可放在仓库根目录或 `track_h/` 中，启动器会优先使用该包并核对冻结清单。若目标机的 GEdit 快照或 PNG 编码与冻结输入有差异，使用这个原始素材包重跑。
+
+默认执行正式 H1 → H2 → H3 → H4。整轮涉及数千个串行请求。给同一命令追加 `--dry-run` 可在 CPU 上核验素材、列出路径和环境版本，追加 `--run-mode cal3` 可运行短轮，追加 `--stages H1 H2` 可选择阶段。H2 默认 24 来源一轮，`--representative-sources 48` 切换成 48 来源两轮。正式模式的 H1、H3 按 48 来源两轮计时。
+
+| 模型 | H20 权重目录 | 覆盖参数 |
+|---|---|---|
+| FLUX.1 Kontext Dev | `/data7/homie/models/FLUX.1-Kontext-dev` | `--flux-model` |
+| Qwen-Image-Edit 原版 | `/data7/homie/models/Qwen-Image-Edit` | `--qwen-model` |
+| LongCat-Image-Edit | `/data7/homie/models/LongCat-Image-Edit` | `--longcat-model` |
+
+历史 H20 运行环境使用 Torch `2.11.0+cu129` 和 vLLM `0.26.0+cu129`。Qwen 与 LongCat 还需冻结的 Diffusers `0.38.0` 和 Transformers `5.5.3` 接口。各阶段检查所用模型的本地权重哈希。
+
+## 在其他 Hopper 主机指定运行参数
+
+将另行传输的 `track_h_assets_v2.tar.gz` 和同名 `.sha256` 文件放在同一目录，用目标环境的 Python 运行。
 
 ```bash
-/mnt/sda1/experiments/flux_a40_kontext_28step_20260912/envs/flux/bin/python -u /mnt/sda1/experiments/sparseedit-track-h/track_h/run_track_h.py \
+python -u track_h/run_track_h.py \
   --gpu-uuid GPU-REPLACE-WITH-UUID-FROM-NVIDIA-SMI-L \
   --assets /path/to/track_h_assets_v2.tar.gz \
-  --output /mnt/sda1/experiments/sparseedit-track-h-run-01
+  --output /path/to/sparseedit-track-h-run-01 \
+  --flux-model /path/to/FLUX.1-Kontext-dev \
+  --qwen-model /path/to/Qwen-Image-Edit \
+  --longcat-model /path/to/LongCat-Image-Edit
 ```
 
-`--output` 使用新目录。整轮正式跑涉及数千个串行请求。短窗口可给同一条命令追加 `--run-mode cal3` 或 `--stages H1 H2`。H2 默认 24 来源一轮，`--representative-sources 48` 切换成 48 来源两轮。正式模式的 H1、H3 均按 48 来源两轮计时。加 `--dry-run` 可以在不初始化 CUDA 的情况下核验素材包并列出入口。
-
-| 模型 | 默认权重目录 | 覆盖参数 |
-|---|---|---|
-| FLUX.1 Kontext Dev | `/mnt/sda1/experiments/flux_a40_kontext_28step_20260912/models/FLUX.1-Kontext-dev` | `--flux-model` |
-| Qwen-Image-Edit 原版 | `/mnt/sda1/models/Qwen-Image-Edit` | `--qwen-model` |
-| LongCat-Image-Edit | `/mnt/sda1/models/meituan-longcat/LongCat-Image-Edit` | `--longcat-model` |
-
-沿用历史运行环境 Python 3.12.14、Torch 2.11.0、Triton 3.6.0、vLLM 0.26.0。Qwen 和 LongCat 运行还检查冻结 Diffusers 和 Transformers 接口及版本。Qwen 路径使用 Diffusers 0.38.0、Transformers 5.5.3。三个模型的权重在目标机按冻结资产清单验证。模型路径不同可加表中的参数。单独跑 H1 时可用 `--qwen-python` 指定兼容的 Qwen 解释器。选择 H3 时，启动解释器需要同时具备三个模型的依赖。
+`--output` 使用新目录。可用 `--qwen-python` 为 H1 指定兼容的 Qwen 解释器。H3 使用启动解释器，需同时具备三个模型的依赖。
 
 ## 实际运行范围
 
@@ -42,4 +55,4 @@ git clone --branch track-h-serial-v2 https://github.com/leehm00/sparseedit.git /
 
 运行中的阶段状态写入 `session_progress.json`，各阶段的原始日志位于 `H1.log` 至 `H4.log`。结束后查看 `report.md` 和总 `completion.json`，以及对应阶段目录下的逐请求收据。结果归档包含报告、日志、收据、动作轨迹与输出 PNG。执行结束时会打印回传文件路径。
 
-回传运行目录旁的 `sparseedit-track-h-run-01_receipts.tar.gz` 和其 `.sha256` 文件。退出码 0 表示所有所选阶段通过，2 表示部分覆盖或部分结果，1 表示启动或执行错误，130 表示操作员中断。复跑使用新输出目录以便保留每次原始结果。
+回传运行目录旁的 `*_receipts.tar.gz` 和对应的 `*_receipts.tar.gz.sha256`。退出码 0 表示所有所选阶段通过，2 表示部分覆盖或部分结果，1 表示启动或执行错误，130 表示操作员中断。复跑使用新输出目录以便保留每次原始结果。

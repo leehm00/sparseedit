@@ -1,0 +1,290 @@
+[
+  {
+    "case_id": "background_change_da491710942a88d0dd2059ec7d7e9ee6",
+    "image": "test/f927628b9a64171c75f47af76fe449458bb58702827f6d7b96bfcadafd3bf27a.png",
+    "prompt": "Change the background of this image to Tiananmen Square.",
+    "split": "test"
+  },
+  {
+    "case_id": "color_alter_8c541c8aaed6d5a8eb2d86162d39d01b",
+    "image": "test/e2a76e1940f6edacddcda4a5e3a8a05b64b160b5e19a2b03a583a76a4c82d6c6.png",
+    "prompt": "Change the background of the image to light sea color, with a gold border.",
+    "split": "test"
+  },
+  {
+    "case_id": "material_alter_cc99cdd8f171dfacc44cddb50b690743",
+    "image": "test/df12ad49cca22dbe7e04378b3f0f59e9c3a8211a9f12f04637d43db464946263.png",
+    "prompt": "Reshape the kitten using clay.",
+    "split": "test"
+  },
+  {
+    "case_id": "motion_change_aefbfe530e2ce5323e5be6ea2575815e",
+    "image": "test/7855c5795cd9bbbb07f37f93acc312111d26bcab17fab22b32f71c6d1cc9718a.png",
+    "prompt": "make the action of the man to kissing",
+    "split": "test"
+  },
+  {
+    "case_id": "ps_human_32d356cc309cfe3682305e2c3c2adfd9",
+    "image": "test/a84965be1a071bd8bbc7f1f640c781e6d82200e6eb2451dc42c1673abec54179.png",
+    "prompt": "Without altering or beautifying anything else, just shape my eyebrows to suit me.",
+    "split": "test"
+  },
+  {
+    "case_id": "style_change_1f08678913cf5274ac110ee34ef2b8d8",
+    "image": "test/d6404b6284bd66679dac824a2feffba0caaa138d09c2a667d1383073d9e7d866.png",
+    "prompt": "Create an artwork in a tribal aesthetic.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_add_f35092d58408ce805d5778fd13ad950c",
+    "image": "test/075fbaaf2780fa638253a9fa6a656dde58a0772abd1f85b4cc5c18502594ec7a.png",
+    "prompt": "Can you Photoshop a boyfriend for me? I want a couple’s photo.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_remove_b5729b790593f7065bf7ae2f7674c1e2",
+    "image": "test/8a149a274db93ca8829e34e306f948182fb0eb8cfc49900532739ef6e47cd54d.png",
+    "prompt": "Remove the bangs.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_replace_2bf9fc7119ba64e9bb1579221e788885",
+    "image": "test/ead772f1abab32d42a1dbffccfd13d601e4298056d72fadb5a33bd80929dbf80.png",
+    "prompt": "Give her a different outfit.",
+    "split": "test"
+  },
+  {
+    "case_id": "text_change_510f45e1134cf029ef152acee6aaf6dd",
+    "image": "test/d695c33abba670f8fabb8f034a1c76b2772ee009d491eda91b49f3efe8097331.png",
+    "prompt": "Change the text 'ESTATE TACHEN' to 'Timeless Fashion'",
+    "split": "test"
+  },
+  {
+    "case_id": "tone_transfer_cea51a1910ce86cd42a393ba7417daf3",
+    "image": "test/497104d14fde9739f6f6ab9d488ebf0860c0b09fc38be5fa92c967b48226c777.png",
+    "prompt": "Enhance the image quality.",
+    "split": "test"
+  },
+  {
+    "case_id": "background_change_ba8c75293f0f60353f6afb4b76e7eda0",
+    "image": "test/bea6d798932c160ab2144f213a32aab55f41fc3233e53ae4ee236ff91327114b.png",
+    "prompt": "Adjust the background to the ocean.",
+    "split": "test"
+  },
+  {
+    "case_id": "color_alter_b94ccee6f986cf0fddb523eaae04bdfa",
+    "image": "test/ef4850ddd9308bac273c946bc5837beec41aa7a83aa4bba6a0db4de9a5a55f40.png",
+    "prompt": "change the color of shirt to gray",
+    "split": "test"
+  },
+  {
+    "case_id": "material_alter_522ca43195a09cb195944e4154fb3286",
+    "image": "test/d350e591cf0665752cc8f90eab41552d005724afd35079046383d9f34eeaa14a.png",
+    "prompt": "Make the seagull from resin.",
+    "split": "test"
+  },
+  {
+    "case_id": "motion_change_0a4769356f68ed88de0d0eb3aba89eb6",
+    "image": "test/2b945b01ade71b6ee50ffeaffaa9661bfc0fb9dd5083254cfad01cd4b64bae2b.png",
+    "prompt": "Change the man's gesture to raising his hands",
+    "split": "test"
+  },
+  {
+    "case_id": "ps_human_ca9fc1fd8ffd6fdc77d694c5786a69db",
+    "image": "test/07b8ffe98625a9f917ad4a1f26e9052d6ed91f61b17f0deb929fc9ff9745ed3b.png",
+    "prompt": "Make his nose higher.",
+    "split": "test"
+  },
+  {
+    "case_id": "style_change_acda14bb5323b325128b624ecc6652c0",
+    "image": "test/59308e650c6cbd115aac501481c42bf645aeb8a636024a3af12606bca3b31e4a.png",
+    "prompt": "Modify this image in a Ghibli style.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_add_3ec57ad1669a3841f18e151a487bc767",
+    "image": "test/ade4ba1ff8ef2d8dadf342f4c562feb9abd03c2218107e59f11e2fc8dd7981ac.png",
+    "prompt": "Add glasses in an intellectual style, giving a high-knowledgeable vibe.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_remove_fe511143bd74c0262075af599364dbcc",
+    "image": "test/d6cb438077954ed4762ef51e81e67c9845b24ce67ec87eef0349e9c5bd9fa3e0.png",
+    "prompt": "Remove the girl inside the window.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_replace_619ba60ef621caf9f1412bfa7a3eb5c1",
+    "image": "test/8f0f591e7bda37cf1efd858a5f9cd5cf815e73dc9fbd81b7ca1d241c3b8c62dc.png",
+    "prompt": "Change the clothes of the girl on the left side of the image to a black-and-white striped dress.",
+    "split": "test"
+  },
+  {
+    "case_id": "text_change_c3e2d59003688478213a86fcee494bad",
+    "image": "test/f8b9f692c9a329adea49e42b9160341ca93d108370d846f7cf24e80d350f7329.png",
+    "prompt": "Replace the text 'lululemon' with 'lelolelol'",
+    "split": "test"
+  },
+  {
+    "case_id": "tone_transfer_9d26293b9cc3ffd9df59117abbd9783d",
+    "image": "test/544340c9b2c130eba78f6ee9081c77dd635631ebcb74af669d746f0cf38695cc.png",
+    "prompt": "Restore and colorize the image.",
+    "split": "test"
+  },
+  {
+    "case_id": "background_change_05040717fb0f2ac80083ef81ee206ace",
+    "image": "test/dc57a1afbeb52d1d3e62fae938e426d01989967f5d55a84d2cb40ab80d667d36.png",
+    "prompt": "Change the background to a forest.",
+    "split": "test"
+  },
+  {
+    "case_id": "color_alter_69d1ef2ac7a987ce31e0aa2d9e96beea",
+    "image": "test/22abaaca6eabc83148581da97efbf44b90d5a09618a92b0eb33a7a2414f8db85.png",
+    "prompt": "Change the tablecloth color to bright red.",
+    "split": "test"
+  },
+  {
+    "case_id": "material_alter_dd0e86152b637efa3cc71b41fb8aaddc",
+    "image": "test/2e075a22ef09b52e372562fe0d5e5aab66134f8fc4daa9e8d16c6759ba204af3.png",
+    "prompt": "Create a rubber-textured turtle identical to this one.",
+    "split": "test"
+  },
+  {
+    "case_id": "motion_change_e648d94e8f66940befa13e34039be176",
+    "image": "test/13f1abbdf11ab2caeeb66d821b938d647527195f90d8b6455a8d923a319b356f.png",
+    "prompt": "Animate the cat in the image.",
+    "split": "test"
+  },
+  {
+    "case_id": "ps_human_0e38f5cee6a69fb6b1817b1685618e91",
+    "image": "test/a78f48e9063bb026cbd59ace0be762e1ae095e6f50940614640adaea81b00b9b.png",
+    "prompt": "Remove his abs and add more fat to his body",
+    "split": "test"
+  },
+  {
+    "case_id": "style_change_27e4b539c6355586fe2935d6a90bba61",
+    "image": "test/427052548ba5d6d9e6358bdd9b456f8bb4fde2495e07c2338204622e4b85fe42.png",
+    "prompt": "Adjust the image style to an oil painting with bold brushstrokes.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_add_bcb9d7a80eaf8a5f630cc78b6bce0b6c",
+    "image": "test/f10370c509e907b566ea0caba96f7b414260c8af002f1ce05a7474e710df8120.png",
+    "prompt": "Add two small dogs sitting face-to-face in the foreground.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_remove_1b05dbce0dc0e981e4eb38b27c2c0167",
+    "image": "test/a0deff59a62f8b49608078a8ae6cb8375a8324b6fb18e46a44577ebc0437039f.png",
+    "prompt": "remove the stuffed animals",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_replace_d5f8ef8ebda32869bfc8b7fefc88f364",
+    "image": "test/1baa5edef33cfc9280ad96c6184b462b41ba7ed3d687988be99988750dbd9c19.png",
+    "prompt": "Replace the bed with a sofa.",
+    "split": "test"
+  },
+  {
+    "case_id": "text_change_11e198f3745e800957d19098cf29c99b",
+    "image": "test/9cacc2f2a2857c712aa9f1263505ab5154b6de01c89f45b9477fc9ea580fa71f.png",
+    "prompt": "Change the text '500' to '250'",
+    "split": "test"
+  },
+  {
+    "case_id": "tone_transfer_051ce492fd93f74add67a5fea2ec1f20",
+    "image": "test/e53fa52a28ae483163132718891c4350822e19b741b04cd7623bed89bfaa1de9.png",
+    "prompt": "change the time to prehistoric era",
+    "split": "test"
+  },
+  {
+    "case_id": "background_change_0f385bcff859231789a9c978cafecc2a",
+    "image": "test/a0b04b39eabac9f2a8ccf85cd400272aad618896a7c859d81462e738d209bdd0.png",
+    "prompt": "Change the background to a starry sky.",
+    "split": "test"
+  },
+  {
+    "case_id": "color_alter_bfdbf8372bc32e04bf6d6d0e692fdbf4",
+    "image": "test/17bbeea7b66db498882e0a8728c4927f39ffc55f76d0b95fbaa2bfdf43bf2207.png",
+    "prompt": "change the color of bird to tan",
+    "split": "test"
+  },
+  {
+    "case_id": "material_alter_0cf6ae6de96b2d07c717f8c3bf9517fa",
+    "image": "test/43ad4ad1ff0e0e3c8886e765a8f4b43a19c908b30ff0865c079a58b436778c4e.png",
+    "prompt": "Change the cup in hand to ceramic.",
+    "split": "test"
+  },
+  {
+    "case_id": "motion_change_1941828e44744f4cd248560b4b67529c",
+    "image": "test/e965f86c0e5fa8d000a287f1a7a8e76a2ab3f738e691eda983c08770d36c9e13.png",
+    "prompt": "Add a cherry-eating action without changing the original character.",
+    "split": "test"
+  },
+  {
+    "case_id": "ps_human_3190e10334ec71222a324bf0b2e3a459",
+    "image": "test/d30dfdce6c692cdd4c0471be8df9074026b0ae2b767a67d8b9377521140218db.png",
+    "prompt": "Make him look very serious",
+    "split": "test"
+  },
+  {
+    "case_id": "style_change_74d28960183c3490877d0da05b4ced6b",
+    "image": "test/c2562e12689ed84ef5a8d4cb605bd9043ccf99ea340fafda3089f81118cb9ec0.png",
+    "prompt": "Replace the image style with a 3D effect.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_add_4000f5cdc69f67b283228009f51133fa",
+    "image": "test/5c06a1bd4c69323e16a4041f3210ff6263c8df571279dbbdd04c5dce22bdf15b.png",
+    "prompt": "Add a blue feathered helmet.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_remove_17f4fec8b5c096e4ee3e8f168f93d05d",
+    "image": "test/645f71f19fe65f3a6ed63f6469e80545891933998ebf52c1f92c1987e02bed2a.png",
+    "prompt": "Delete the red headscarf.",
+    "split": "test"
+  },
+  {
+    "case_id": "subject_replace_02bc73fdbbb74f6ed7fd480b6b61abe8",
+    "image": "test/358a8e06ea243a0433530ccd15460f658515ae070f22f27ba7aed5d9ec8d1a24.png",
+    "prompt": "Replace the bus with a truck.",
+    "split": "test"
+  },
+  {
+    "case_id": "text_change_89714e3ea9345ea5483ac6d5856915fe",
+    "image": "test/ef85f722ed61d12dc829be6e6662580eb584c40c769c287356adc07f16daae25.png",
+    "prompt": "Replace the text 'Salmon' with 'Sandwich'",
+    "split": "test"
+  },
+  {
+    "case_id": "tone_transfer_3549b73c635e7f5d67d728bd582daffd",
+    "image": "test/93ce7f2060da668a0f572c55a3f9b7926b6ab345ff050bf6b02d861787a1d83d.png",
+    "prompt": "change the weather to snowstorm",
+    "split": "test"
+  },
+  {
+    "case_id": "background_change_d5ca6ec7c3a7e2091afdbb852beb67a0",
+    "image": "test/1d73503a5055663edc6c8a8a2f5f1f4b0d550f05a2b09dce0faccc53e0b61e45.png",
+    "prompt": "Change the background to a cartoon park.",
+    "split": "test"
+  },
+  {
+    "case_id": "color_alter_bc659e44391c92449841e3cd72dcd17b",
+    "image": "test/d22b85d11f72c39e87f3333405a9b35a196f40492860726184a7521f1856f744.png",
+    "prompt": "Make her hair shorter and darker, black.",
+    "split": "test"
+  },
+  {
+    "case_id": "material_alter_6db0677c1fa5b1a266e9c078d5cb175d",
+    "image": "test/f4d34565ce18cee90bb95392b01bc863266e0bd2120e5a01618fcfab0e768d36.png",
+    "prompt": "Make the clothing fabric from premium linen.",
+    "split": "test"
+  },
+  {
+    "case_id": "motion_change_df666978387df220cd714f7b2f80b673",
+    "image": "test/f11b998e7f5f443a103cc00db800ccc528fcbca06801c51ee0c8cf7abac480f1.png",
+    "prompt": "Make the people in the image smile happily.",
+    "split": "test"
+  }
+]
