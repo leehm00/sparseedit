@@ -263,7 +263,7 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
                 raise ValueError("cache release preceded the final scheduler step")
             denoiser.release_context()
             if session is None:
-                denoiser._graph_pool = None
+                gc.collect()
             torch.cuda.empty_cache()
             return original(*args, **kwargs)
         return decode
@@ -294,7 +294,11 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
         if metadata["compact_attention"] != compact_attention or (
             compact_attention == "varlen" and not metadata["shared_graph_pool"]
         ):
-            raise ValueError(f"Qwen {arm} attention or shared pool differs: {metadata['compact_attention']}")
+            raise ValueError(
+                f"Qwen {arm} attention or shared pool differs: "
+                f"compact_attention={metadata['compact_attention']!r} "
+                f"shared_graph_pool={metadata.get('shared_graph_pool')!r}"
+            )
     else:
         expected = dict.fromkeys(replays, 0)
     if replays != expected:

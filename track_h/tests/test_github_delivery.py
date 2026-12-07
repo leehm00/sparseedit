@@ -748,3 +748,94 @@ def test_h7_connectivity_and_routing_helpers(monkeypatch):
     )
     assert ext["full_steps"] == 1 and ext["sparse_steps"] == 1 and ext["reuse_steps"] == 2
     assert ext["peak_allocated_bytes"] == 123
+
+
+def test_qwen_sparse_preserves_shared_graph_pool_metadata_until_run_returns(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from PIL import Image
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+    from track_h_qwen.frozen.qwen_image import sparseedit_native_pipeline
+
+    monkeypatch.setattr(run_stage, "check_no_foreign_cuda_process", lambda: None)
+    img = Image.new("RGB", (8, 8))
+    actions = ["full" if i in run_stage.FULL_STEPS else "sparse" for i in range(28)]
+
+    class FakeTrace:
+        active_count = 10
+        generated_tokens = 50
+        steps = [SimpleNamespace(action=a, indices=[] if a == "full" else [0]) for a in actions]
+
+        def save(self, out_path):
+            out_path.write_text("{}\n")
+
+    class FakeDenoiser:
+        def __init__(self, pipeline, config, *, mode, freeze_text, graph, joint_cfg, compact_attention="varlen"):
+            self.pipeline = pipeline
+            self.graph = graph
+            self.joint_cfg = joint_cfg
+            self.compact_attention = compact_attention
+            self._graph_pool = ("pool", 1) if (graph and compact_attention == "varlen") else None
+            self.step = 27
+            self.branch_order = []
+            self.released = False
+
+        def release_context(self):
+            self.released = True
+
+        def run(self, **kwargs):
+            # Diffusers runs VAE decode before QwenSparseDenoiser.run() builds metadata.
+            assert self.pipeline.vae.decode("latents") == "decoded"
+            assert self.released is True
+            sparse_steps = actions.count("sparse")
+            metadata = {
+                "step_actions": actions,
+                "joint_cfg": self.joint_cfg,
+                "graph_requested": self.graph,
+                "compact_attention": self.compact_attention,
+                "shared_graph_pool": self._graph_pool is not None,
+                "graph_replays": {"joint": sparse_steps} if self.graph else {},
+                "capture_step_indices": [8] if self.graph else [],
+                "device_events": [
+                    {"name": f"step{i}:op", "milliseconds": 2.0 if i == 8 else 1.0}
+                    for i in range(28)
+                ],
+                "native_request_wall_seconds": 0.1,
+                "arithmetic": f"{self.compact_attention}_joint_cfg_b2",
+                "reference_tokens": 50,
+                "text_tokens": 10,
+            }
+            return SimpleNamespace(
+                output=SimpleNamespace(images=[img]),
+                trace=FakeTrace(),
+                metadata=metadata,
+            )
+
+    monkeypatch.setattr(sparseedit_native_pipeline, "QwenSparseDenoiser", FakeDenoiser)
+
+    empty_calls = []
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            synchronize=lambda: None,
+            reset_peak_memory_stats=lambda: None,
+            empty_cache=lambda: empty_calls.append(1),
+            max_memory_allocated=lambda: 1234,
+            max_memory_reserved=lambda: 5678,
+        )
+    )
+    fake_pipeline = SimpleNamespace(vae=SimpleNamespace(decode=lambda *_a, **_kw: "decoded"))
+
+    for arm, expected_attn, expected_pool in (
+        ("varlen_joint_cfg_b2", "varlen", True),
+        ("masked_joint_cfg_b2", "masked", False),
+    ):
+        case_dir = tmp_path / arm
+        case_dir.mkdir(parents=True)
+        _, timing, _ = run_stage.qwen_sparse(
+            fake_torch, fake_pipeline, {}, img, "edit prompt", case_dir, 0.2, arm, None
+        )
+        assert timing["compact_attention"] == expected_attn
+        assert timing["shared_graph_pool"] is expected_pool
+        saved = json.loads((case_dir / "execution.json").read_text())
+        assert saved["shared_graph_pool"] is expected_pool
+    assert len(empty_calls) >= 4

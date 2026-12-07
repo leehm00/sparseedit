@@ -1532,9 +1532,9 @@
     "track_h/ncu_step.py": "50f803ea2001fe429cdede1938a8fcb214eabe5c358eae7b5b733c217b7ccbdc",
     "track_h/qwen_session.py": "dabcdb9039bef908c234f4a7be6f029adaaf83403033b12a6370e4aedbf759e1",
     "track_h/run_h20.sh": "20752742a67ffe9d393a1739403edb6d6eda1bbc61a7227e60512e4e3f862282",
-    "track_h/run_stage.py": "e26419734f5ce617064dc25fb9b4524e98fbc8f4e9e9fdda0c5719024043b110",
+    "track_h/run_stage.py": "9828f13748a9b7c8f1790827ca197f961ffcb4f0536196f59d87ea223456b07a",
     "track_h/run_track_h.py": "fe6bb5e27ae80db8e0f3de18a5bc0fcc04b8a37c45729255b3b8e2075313f1ad",
-    "track_h/tests/test_github_delivery.py": "384535fbc25ec1561fbce323d63d18022d7bbff0b5d41e060ea1659cb8aeb1e4",
+    "track_h/tests/test_github_delivery.py": "efbcf7b6751068bb30330e5915091413523cd098a7a3f4e5da7e7a2e28bc9f1c",
     "track_h/tests/test_gpu_pool.py": "76d8d7a25305f130475a36d46c57e87e48d6c10aa464af204bc9366ffb56a999",
     "track_h/tests/test_h20_delivery_v5.py": "fdee0a0c8c2c0d98b59bafaf8ac0ac56b99dcea52f004631a93a2924d6247487",
     "track_h/tests/test_qwen_varlen_joint_cfg.py": "b1a0fd9f115e8a38bddcf3c8772f0179c127bf20e55961c247cc2bb29ba8146e"
