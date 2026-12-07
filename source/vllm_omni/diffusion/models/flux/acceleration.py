@@ -27,6 +27,8 @@ FluxAccelerationMethod = Literal[
     "cache_dit",
     "toca",
     "ras",
+    "ras_cfg_compose",
+    "regione_cfg_isolated",
     "regione",
     "spotedit",
     "sparseedit",
@@ -126,6 +128,10 @@ class FluxKontextAccelerationConfig:
 
     method: FluxAccelerationMethod = "dense"
     num_inference_steps: int = 28
+
+    cfg_ports_version: str = ""
+    cfg_ports_full_execution: bool = False
+    cfg_ports_admission_directory: str = ""
 
     toca_fresh_ratio: float = 0.07
     toca_fresh_threshold: int = 4
@@ -246,12 +252,23 @@ class FluxKontextAccelerationConfig:
             "cache_dit",
             "toca",
             "ras",
+            "ras_cfg_compose",
+            "regione_cfg_isolated",
             "regione",
             "spotedit",
             "sparseedit",
         }
         if self.method not in supported:
             raise ValueError(f"unsupported FLUX acceleration method: {self.method}")
+        if self.method in {"ras_cfg_compose", "regione_cfg_isolated"}:
+            if self.cfg_ports_version != "serial_v1":
+                raise ValueError("CFG ports require explicit cfg_ports_version=serial_v1")
+            if self.num_inference_steps != 28:
+                raise ValueError("CFG ports admission requires the frozen 28-step schedule")
+            if type(self.cfg_ports_full_execution) is not bool:
+                raise ValueError("cfg_ports_full_execution must be a boolean")
+            if self.cfg_ports_full_execution and self.method != "regione_cfg_isolated":
+                raise ValueError("full-execution override is a RegionE admission control")
         if self.num_inference_steps <= 0:
             raise ValueError("num_inference_steps must be positive")
         if self.method == "sparseedit":
@@ -607,7 +624,7 @@ class FluxKontextAccelerationConfig:
                 raise ValueError(
                     "FLUX Kontext ToCa currently requires toca_token_scope='generated'"
                 )
-        if self.method == "ras":
+        if self.method in {"ras", "ras_cfg_compose"}:
             if not 0.0 < self.ras_target_ratio <= 1.0:
                 raise ValueError("ras_target_ratio must be in (0, 1]")
             if self.ras_ratio_schedule not in {"linear", "constant"}:
@@ -644,7 +661,7 @@ class FluxKontextAccelerationConfig:
                 raise ValueError(
                     "ras_dense_steps use 1-based values within the denoising schedule"
                 )
-        if self.method == "regione":
+        if self.method in {"regione", "regione_cfg_isolated"}:
             if self.regione_warmup_step < 1:
                 raise ValueError("regione_warmup_step must be at least 1")
             if self.regione_post_step < 0:
@@ -774,6 +791,9 @@ class FluxKontextAccelerationConfig:
         return cls(
             method=method,  # type: ignore[arg-type]
             num_inference_steps=num_inference_steps,
+            cfg_ports_version=str(values.get("cfg_ports_version", "") or ""),
+            cfg_ports_full_execution=values.get("cfg_ports_full_execution", False),
+            cfg_ports_admission_directory=str(values.get("cfg_ports_admission_directory", "") or ""),
             toca_fresh_ratio=float(resolved("toca_fresh_ratio", 0.07)),
             toca_fresh_threshold=int(resolved("toca_fresh_threshold", 4)),
             toca_ratio_scheduler=str(resolved("toca_ratio_scheduler", "ToCa-ddim50")),
@@ -969,7 +989,15 @@ class FluxKontextAccelerationConfig:
 
     @property
     def uses_custom_transformer_path(self) -> bool:
-        return self.method in {"toca", "ras", "regione", "spotedit", "sparseedit"}
+        return self.method in {
+            "toca",
+            "ras",
+            "regione",
+            "spotedit",
+            "sparseedit",
+            "ras_cfg_compose",
+            "regione_cfg_isolated",
+        }
 
     @property
     def uses_specialized_runtime(self) -> bool:
@@ -984,6 +1012,10 @@ class FluxKontextAccelerationConfig:
             "num_inference_steps": self.num_inference_steps,
         }
         prefix = f"{self.method}_"
+        if self.method in {"ras_cfg_compose", "regione_cfg_isolated"}:
+            prefix = "ras_" if self.method == "ras_cfg_compose" else "regione_"
+            metadata["cfg_ports_version"] = self.cfg_ports_version
+            metadata["cfg_ports_full_execution"] = self.cfg_ports_full_execution
         for name, value in self.__dict__.items():
             if name.startswith(prefix):
                 metadata[name] = list(value) if isinstance(value, tuple) else value

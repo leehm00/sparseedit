@@ -27,6 +27,7 @@ LOCK_ROOT = Path("/tmp")
 STAGES = {
     "H1": {"model": "qwen", "resolutions": [768, 1024],
            "fixed_arms": ["dense", "dense_graph", "direct", "ready", "cond_persist_b1", "varlen_joint_cfg_b2"],
+           "cal3_extra_arms": ["direct", "cond_persist_b1", "masked_joint_cfg_b2"],
            "online_arms": ["dense", "online_kb"],
            "online_control": "online_serial", "correctness": "forced actions and indices",
            "session_repetitions": {"cold": 1, "hot": 3},
@@ -34,16 +35,32 @@ STAGES = {
            "heldout_sources": 48},
     "H2": {"model": "flux", "resolutions": [768, 1024, 1536],
            "fixed_arms": ["dense", "direct", "standard_fastops", "sparseedit_pack", "sparseedit_pad64"],
+           "cal3_extra_arms": ["direct", "dense_graph"],
            "online_arms": ["dense", "online_pack", "online_pad64"], "online_resolutions": [768, 1024],
            "online_control": "online_serial", "session_repetitions": {"cold": 1, "hot": 3},
            "idle_prewarm_resolutions": [768, 1024], "heldout_sources": 48},
     "H3": {"model": "longcat", "resolutions": [1024],
            "fixed_arms": ["dense", "dense_graph", "direct", "ready", "sparse_graph"],
+           "cal3_extra_arms": ["direct", "sparse_graph"],
            "online_arms": ["dense", "online_kb"],
            "sparse_cfg": "serial", "heldout_sources": 48},
     "H4": {"models": ["flux", "qwen"], "resolutions": [768, 1024], "calibration_sources": 3,
            "calibration_budgets_pct": [10, 20, 35],
            "heldout_sources": 48, "threshold_mape_pct": 5, "protocol": "Hopper-calibrated transfer"},
+    "H6": {"models": ["qwen", "flux"], "resolutions": [768, 1024],
+           "shards": [
+               {"key": "qwen-768", "model": "qwen", "resolution": 768},
+               {"key": "flux-768", "model": "flux", "resolution": 768},
+               {"key": "flux-1024", "model": "flux", "resolution": 1024},
+           ]},
+    "H7": {"model": "flux", "resolutions": [768, 1024],
+           "shards": [
+               {"key": "teacache-toca-768", "model": "flux", "resolution": 768},
+               {"key": "ras-regione-768", "model": "flux", "resolution": 768},
+               {"key": "routing-768", "model": "flux", "resolution": 768},
+               {"key": "selector-768", "model": "flux", "resolution": 768},
+               {"key": "selector-1024", "model": "flux", "resolution": 1024},
+           ]},
 }
 DEFAULT_MODELS = {
     "qwen": "/data7/homie/models/Qwen-Image-Edit",
@@ -243,7 +260,12 @@ def run(args, stages, plan, assets):
                 with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
-                    if stage != "H4":
+                    if stage == "H6":
+                        cmd.extend((
+                            "--qwen-model", str(Path(plan["model_paths"]["qwen"]).resolve()),
+                            "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),
+                        ))
+                    elif stage != "H4":
                         model = plan["stages"][stage]["model"]
                         cmd.extend(("--model", str(Path(plan["model_paths"][model]).resolve())))
                     result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
@@ -351,6 +373,17 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
                     "--model", str(Path(plan["model_paths"]["qwen"]).resolve()),
                     "--stage-dir", str((out / "H5").resolve()),
                 ]
+            elif "shard_key" in job:
+                model = job["model"]
+                stage_dir = (out / job["stage"] / "shards" / job["shard_key"]).resolve()
+                cmd = [
+                    sys.executable, "-u", str(HERE / "run_stage.py"), job["stage"],
+                    "--output", str(out), "--mode", args.run_mode,
+                    "--shard", job["shard_key"],
+                    "--resolution", str(job["resolution"]),
+                    "--stage-dir", str(stage_dir),
+                    "--model", str(Path(plan["model_paths"][model]).resolve()),
+                ]
             else:
                 model = plan["stages"][job["stage"]]["model"]
                 stage_dir = (out / job["stage"] / "shards" / str(job["resolution"])).resolve()
@@ -384,10 +417,11 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
         def complete(job, returncode):
             wall_seconds = perf_counter() - job.pop("_started_perf")
             finished_utc = now()
+            shard_sub = job.get("shard_key") or str(job["resolution"])
             path = (
                 out / "H5" / "completion.json"
                 if job["stage"] == "H5"
-                else out / job["stage"] / "shards" / str(job["resolution"]) / "completion.json"
+                else out / job["stage"] / "shards" / shard_sub / "completion.json"
             )
             data = json.loads(path.read_text()) if path.is_file() else {}
             status = data.get("status", "FAILED")

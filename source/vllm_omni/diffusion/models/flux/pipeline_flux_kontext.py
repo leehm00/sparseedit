@@ -1025,9 +1025,16 @@ class FluxKontextPipeline(
                 "reserved_before_denoise_bytes": torch.cuda.memory_reserved(device),
             }
         self._last_flux_acceleration_metadata = None
+        is_cfg_port = acceleration_config.method in {"ras_cfg_compose", "regione_cfg_isolated"} or bool(
+            acceleration_config.cfg_ports_admission_directory
+        )
+        cfg_ports_generated_tokens = int(latents.shape[1]) if is_cfg_port else 0
+        cfg_ports_reference_tokens = int(image_latents.shape[1]) if (is_cfg_port and image_latents is not None) else 0
+        if is_cfg_port and not formal_memory and device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(device)
         stage_denoise_started = time.perf_counter()
         with ledger if ledger is not None else nullcontext():
-            latents = self.diffuse(
+            diffuse_kwargs = dict(
                 prompt_embeds=prompt_embeds,
                 pooled_prompt_embeds=pooled_prompt_embeds,
                 negative_prompt_embeds=negative_prompt_embeds,
@@ -1047,6 +1054,12 @@ class FluxKontextPipeline(
                 callback_on_step_end=callback_on_step_end,
                 callback_on_step_end_tensor_inputs=callback_on_step_end_tensor_inputs,
             )
+            if is_cfg_port:
+                from vllm_omni.diffusion.models.flux.cfg_ports_runtime import admission_diffuse
+
+                latents = admission_diffuse(self, **diffuse_kwargs)
+            else:
+                latents = self.diffuse(**diffuse_kwargs)
         self._last_flux_stage_timings["denoise_wall_seconds"] = time.perf_counter() - stage_denoise_started
         if ledger_memory:
             torch.cuda.synchronize(device)
@@ -1106,6 +1119,19 @@ class FluxKontextPipeline(
                 "step_records": [],
             }
             metadata["pipeline_timing"] = dict(getattr(self, "_last_flux_stage_timings", {}) or {})
+            if is_cfg_port:
+                from vllm_omni.diffusion.models.flux.cfg_ports_runtime import enrich_metadata
+
+                enrich_metadata(
+                    self,
+                    metadata,
+                    true_cfg_scale=true_cfg_scale,
+                    guidance_scale=guidance_scale,
+                    negative_prompt=negative_prompt,
+                    do_true_cfg=do_true_cfg,
+                    generated_tokens=cfg_ports_generated_tokens,
+                    reference_tokens=cfg_ports_reference_tokens,
+                )
             if use_serial_cache:
                 metadata["track_a_session"] = {"mode": serial_mode, **session_witness}
             if ledger_memory:

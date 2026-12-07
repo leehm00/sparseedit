@@ -32,8 +32,21 @@ def test_gpu_pool_plan_lists_model_resolution_jobs():
     plan = json.loads(output)
     assert plan["hardware"]["physical_gpu_indices"] == [4, 5, 6, 7]
     assert plan["hardware"]["scheduling"] == "dynamic_idle_pool"
-    assert {(job["stage"], job["resolution"]) for job in plan["workloads"]} == {
-        ("H1", 768), ("H1", 1024), ("H2", 768), ("H2", 1024), ("H2", 1536), ("H3", 1024),
+    assert {(job["stage"], job.get("shard_key") or job["resolution"]) for job in plan["workloads"]} == {
+        ("H1", 768),
+        ("H1", 1024),
+        ("H2", 768),
+        ("H2", 1024),
+        ("H2", 1536),
+        ("H3", 1024),
+        ("H6", "qwen-768"),
+        ("H6", "flux-768"),
+        ("H6", "flux-1024"),
+        ("H7", "teacache-toca-768"),
+        ("H7", "ras-regione-768"),
+        ("H7", "routing-768"),
+        ("H7", "selector-768"),
+        ("H7", "selector-1024"),
     }
 
     with_ncu = json.loads(subprocess.check_output(
@@ -345,7 +358,9 @@ def test_gpu_pool_end_to_end_shards_h4_and_uuid_tamper_gate(tmp_path, monkeypatc
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", f"{GPU4},{GPU5}")
     monkeypatch.setenv("MASTER_PORT", "29500")
 
-    rc = run_track_h.main(["--gpus", "4,5", "--gpu-wait-seconds", "5", "--output", str(out)])
+    rc = run_track_h.main(
+        ["--gpus", "4,5", "--stages", "H1", "H2", "H3", "H4", "--gpu-wait-seconds", "5", "--output", str(out)]
+    )
     assert rc == 0
     assert os.environ["CUDA_VISIBLE_DEVICES"] == f"{GPU4},{GPU5}"
 
@@ -450,3 +465,62 @@ def test_gpu_pool_prints_failure_traceback_and_log_path(tmp_path, monkeypatch, c
     assert "synthetic H20 failure: diffusers mismatch" in captured.err
     report = json.loads((out / "report.json").read_text())
     assert "synthetic H20 failure: diffusers mismatch" in report["workloads"]["H3-1024"]["error_summary"]
+
+
+def test_gpu_pool_named_shards_h6_h7_collect_and_tamper_gate(tmp_path):
+    scope = run_track_h.STAGES["H6"]
+    out = tmp_path / "run_h6"
+    records = []
+    for idx, entry in enumerate(scope["shards"]):
+        key = entry["key"]
+        side = entry["resolution"]
+        gpu_uuid = GPU4 if idx % 2 == 0 else GPU5
+        shard_dir = out / "H6" / "shards" / key
+        png = shard_dir / "768" / "case.png"
+        png.parent.mkdir(parents=True, exist_ok=True)
+        png.write_bytes(b"png")
+        write(
+            shard_dir / "requests.json",
+            [{"gpu_uuid": gpu_uuid, "resolution": side, "png": "768/case.png"}],
+        )
+        write(shard_dir / "summary.json", {"shard": key, "resolution": side, "ok": True})
+        write(
+            shard_dir / "completion.json",
+            {
+                "phase": "H6",
+                "status": "PASS",
+                "gpu_uuid": gpu_uuid,
+                "declared_scope": {"resolutions": [side], "shard": key},
+            },
+        )
+        records.append(
+            {
+                "name": f"H6-{key}",
+                "stage": "H6",
+                "resolution": side,
+                "shard_key": key,
+                "model": entry["model"],
+                "gpu_uuid": gpu_uuid,
+                "status": "PASS",
+            }
+        )
+
+    collected = gpu_pool.collect_shards(out, "H6", scope, records)
+    assert collected["status"] == "PASS"
+    assert set(collected["shards"]) == {"qwen-768", "flux-768", "flux-1024"}
+    summary = json.loads((out / "H6" / "summary.json").read_text())
+    assert set(summary) == {"qwen-768", "flux-768", "flux-1024"}
+    requests = json.loads((out / "H6" / "requests.json").read_text())
+    assert {r["png"] for r in requests} == {
+        "shards/qwen-768/768/case.png",
+        "shards/flux-768/768/case.png",
+        "shards/flux-1024/768/case.png",
+    }
+
+    # Tampering declared shard name fails strict collection.
+    comp_path = out / "H6" / "shards" / "flux-768" / "completion.json"
+    tampered = json.loads(comp_path.read_text())
+    tampered["declared_scope"]["shard"] = "wrong-shard"
+    comp_path.write_text(json.dumps(tampered))
+    with pytest.raises(ValueError, match="incorrect shard binding"):
+        gpu_pool.collect_shards(out, "H6", scope, records)

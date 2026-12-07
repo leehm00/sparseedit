@@ -521,3 +521,230 @@ def test_failure_excerpt_skips_resource_tracker_warning_noise(tmp_path):
     )
     assert tb_summary == "ValueError: boom"
     assert run_track_h._stage_env(tmp_path, "GPU-abc")["TOKENIZERS_PARALLELISM"] == "false"
+
+
+def test_h20_qwen_denoiser_session_bind_and_release_cleanup(monkeypatch):
+    import torch
+    from types import SimpleNamespace
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+    import qwen_session
+
+    monkeypatch.setattr(qwen_session.QwenSparseDenoiser, "_transformer_call", lambda self, *a, **kw: "ok")
+
+    def fake_cache():
+        return SimpleNamespace(resets=0, reset_request=None)
+
+    def bind_reset(cache):
+        def _reset():
+            cache.resets += 1
+
+        cache.reset_request = _reset
+        return cache
+
+    # 1. Cold step-1 arena creation resets request branch caches once.
+    denoiser = object.__new__(qwen_session.H20QwenDenoiser)
+    denoiser.session = {}
+    denoiser.eager_joint = False
+    denoiser.arena = None
+    denoiser.compact_templates = {"k": "v"}
+    denoiser._graph_pool = "pool0"
+    denoiser.graph_buffers = {"buf": 1}
+    denoiser._joint_prediction = "pred"
+    denoiser.conditions = {}
+    denoiser.history = SimpleNamespace(velocities=[1, 2])
+    pos_cache, neg_cache = bind_reset(fake_cache()), bind_reset(fake_cache())
+    denoiser.branches = {
+        "positive": SimpleNamespace(cache=pos_cache, pending="p"),
+        "negative": SimpleNamespace(cache=neg_cache, pending="n"),
+    }
+
+    pos_mask = torch.ones((1, 4), dtype=torch.bool)
+    neg_mask = torch.ones((1, 3), dtype=torch.bool)
+    denoiser.step, denoiser.branch_order = -1, []
+    assert denoiser._transformer_call(
+        encoder_hidden_states=torch.zeros(1, 4, 2),
+        encoder_hidden_states_mask=pos_mask,
+    ) == "ok"
+    denoiser.step, denoiser.branch_order = 0, ["positive"]
+    assert denoiser._transformer_call(
+        encoder_hidden_states=torch.zeros(1, 3, 2),
+        encoder_hidden_states_mask=neg_mask,
+    ) == "ok"
+    denoiser.step, denoiser.branch_order = 0, []
+    assert denoiser._transformer_call(
+        encoder_hidden_states=torch.zeros(1, 4, 2),
+        encoder_hidden_states_mask=pos_mask,
+    ) == "ok"
+    assert pos_cache.resets == 1 and neg_cache.resets == 1
+    assert denoiser.arena is not None
+
+    denoiser.release_context()
+    assert denoiser.graph_buffers == {}
+    assert denoiser._joint_prediction is None
+    assert denoiser.conditions == {}
+    assert denoiser.branches["positive"].pending is None
+    assert denoiser.branches["negative"].pending is None
+    assert denoiser.history.velocities == []
+    assert pos_cache.resets == 2 and neg_cache.resets == 2
+    assert set(denoiser.session) == {"arena", "templates", "pool"}
+
+    # 2. Hot step-0 binds session arena/templates/pool and step-0 negative branch validates masks.
+    denoiser.session["arena"]._calibrated.add(0)
+    hot = object.__new__(qwen_session.H20QwenDenoiser)
+    hot.session = denoiser.session
+    hot.eager_joint = False
+    hot.arena = None
+    hot.compact_templates = {}
+    hot._graph_pool = None
+    hot.step, hot.branch_order = -1, []
+    assert hot._transformer_call(
+        encoder_hidden_states=torch.zeros(1, 4, 2),
+        encoder_hidden_states_mask=pos_mask,
+    ) == "ok"
+    assert hot.arena is denoiser.session["arena"]
+    assert hot.arena._calibrated == set()
+    assert hot.compact_templates == {"k": "v"}
+    assert hot._graph_pool == "pool0"
+
+    hot.step, hot.branch_order = 0, ["positive"]
+    assert hot._transformer_call(
+        encoder_hidden_states=torch.zeros(1, 3, 2),
+        encoder_hidden_states_mask=neg_mask,
+    ) == "ok"
+
+    hot.step, hot.branch_order = 0, ["positive"]
+    with pytest.raises(ValueError, match="attention mask changed"):
+        hot._transformer_call(
+            encoder_hidden_states=torch.zeros(1, 3, 2),
+            encoder_hidden_states_mask=torch.zeros((1, 3), dtype=torch.bool),
+        )
+
+
+def test_flux_acceleration_config_covers_all_h6_and_h7_modes():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+    from vllm_omni.diffusion.models.flux.acceleration import FluxKontextAccelerationConfig
+    import h6_ablations
+    import h7_baselines
+
+    def validate(method, opts):
+        payload = dict(opts)
+        payload.setdefault("flux_acceleration_method", method)
+        return FluxKontextAccelerationConfig.from_extra_args(payload, num_inference_steps=28)
+
+    for mode in h6_ablations.CUMULATIVE_MODES:
+        assert validate("sparseedit", h6_ablations.cumulative_options(mode, 0.2, "")).method == "sparseedit"
+    for mode in h6_ablations.LAYOUT_2X2_MODES:
+        opts, _ = h6_ablations.layout_2x2_options(mode, 0.2, "")
+        assert validate("sparseedit", opts).method == "sparseedit"
+    for arm in h6_ablations.ROLE_REFRESH_ARMS:
+        method, opts, _ = h6_ablations.role_refresh_options(arm, "")
+        assert validate(method, opts).method == method
+    for pol in ("singleton", "demand_cap2", "demand_cap3", "eager_prewarm"):
+        assert validate("sparseedit", h6_ablations.multi_budget_options(pol, 0.2, "")).method == "sparseedit"
+
+    for thr in h7_baselines.TEACACHE_THRESHOLDS:
+        method, _, opts = h7_baselines.teacache_options(thr)
+        assert validate(method, opts).method == "tea_cache"
+    for r in h7_baselines.TOCA_RATIOS:
+        method, opts = h7_baselines.toca_options(r)
+        assert validate(method, opts).method == "toca"
+    for r in h7_baselines.RAS_RATIOS:
+        method, opts = h7_baselines.ras_cfg_options(r)
+        cfg = validate(method, opts)
+        assert cfg.method == "ras_cfg_compose" and cfg.cfg_ports_version == "serial_v1"
+    for thr in h7_baselines.REGIONE_THRESHOLDS:
+        method, opts = h7_baselines.regione_cfg_options(thr)
+        cfg = validate(method, opts)
+        assert cfg.method == "regione_cfg_isolated" and cfg.cfg_ports_version == "serial_v1"
+    assert validate("sparseedit", h7_baselines.routing_options(460)).method == "sparseedit"
+    for pol in h7_baselines.SELECTOR_POLICIES:
+        assert validate("sparseedit", h7_baselines.selector_options(pol, 0.2)).method == "sparseedit"
+    method, dense_opts = run_stage.flux_options(0.2, "dense_graph", None)
+    assert method == "dense" and dense_opts["sparseedit_return_metadata"] is True
+
+
+def test_qwen_online_serial_and_trajectory_modules_importable():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "source"))
+    import sparseedit_qwen_online_serial
+    from track_h_qwen import qwen_trajectory
+
+    assert sparseedit_qwen_online_serial.QwenOnlineSerialGraph.arithmetic == "unpadded_native_serial_graph"
+    a = [{"action": "sparse", "indices": [1, 3]}, {"action": "full", "indices": []}]
+    b = [{"action": "sparse", "indices": [1, 4]}, {"action": "full", "indices": []}]
+    assert qwen_trajectory.policy_trace_equal(a, a) is True
+    assert qwen_trajectory.policy_trace_equal(a, b) is False
+
+
+def test_h7_connectivity_and_routing_helpers(monkeypatch):
+    import base64
+    import numpy as np
+    import h7_baselines
+
+    mask = np.array(
+        [
+            [1, 1, 0, 0],
+            [0, 1, 0, 1],
+            [0, 0, 1, 0],
+            [1, 0, 0, 0],
+        ],
+        dtype=bool,
+    )
+    # 4-connected components: {(0,0),(0,1),(1,1)}, {(1,3)}, {(2,2)}, {(3,0)} -> 4 components.
+    assert h7_baselines.count_connected_components_2d(mask) == 4
+    orig_import = __import__
+
+    def no_scipy(name, *args, **kwargs):
+        if name == "scipy":
+            raise ImportError("no scipy")
+        return orig_import(name, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr("builtins.__import__", no_scipy)
+        assert h7_baselines.count_connected_components_2d(mask) == 4
+        assert h7_baselines.count_connected_components_2d(np.zeros((4, 4), dtype=bool)) == 0
+
+    # Bit-packed MSB decode matches protocol.py bitorder and indices decode.
+    packed = bytes([0b11000100, 0b00001000])
+    decoded_b64 = h7_baselines.decode_active_mask_2d(
+        {"active_mask_b64": base64.b64encode(packed).decode(), "active_token_count": 4}, 4, 4
+    )
+    decoded_idx = h7_baselines.decode_active_mask_2d({"indices": [0, 1, 5, 12], "active_token_count": 4}, 4, 4)
+    assert np.array_equal(decoded_b64, decoded_idx)
+
+    summary = h7_baselines.compute_connectivity_summary(
+        [
+            {"selector": "forward", "budget_pct": 20, "step": 8, "case_tag": "a", "components": 10},
+            {"selector": "forward", "budget_pct": 20, "step": 8, "case_tag": "b", "components": 20},
+            {"selector": "forward", "budget_pct": 20, "step": 8, "case_tag": "c", "components": 30},
+        ]
+    )
+    assert summary["per_step"][0]["median"] == 20.0
+    assert summary["per_step"][0]["q1"] == 15.0
+    assert summary["per_step"][0]["q3"] == 25.0
+    assert summary["per_step"][0]["iqr"] == 10.0
+
+    cases = [{"case_tag": f"c{i}"} for i in range(6)]
+    assign = h7_baselines.deterministic_assignment(cases, aggressive_count=2)
+    assert assign == h7_baselines.deterministic_assignment(cases, aggressive_count=2)
+    assert sum(1 for v in assign.values() if v == 460) == 2
+    assert sum(1 for v in assign.values() if v == 921) == 4
+    assert h7_baselines.ratio_for_k(460, 2304) == pytest.approx(460 / 2304)
+
+    ext = h7_baselines.external_baseline_stats(
+        "regione_cfg_isolated",
+        {
+            "runtime_metadata": {
+                "complete_request_peak_memory": {"max_memory_allocated": 123, "max_memory_reserved": 456},
+                "diagnostics": [
+                    {"execution": "full"},
+                    {"execution": "local_compute"},
+                    {"execution": "avd_reuse"},
+                    {"execution": "avd_reuse"},
+                ],
+                "cfg_port_identity": {"port": "regione_cfg_isolated"},
+            }
+        },
+    )
+    assert ext["full_steps"] == 1 and ext["sparse_steps"] == 1 and ext["reuse_steps"] == 2
+    assert ext["peak_allocated_bytes"] == 123

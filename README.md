@@ -31,18 +31,20 @@ Use `nvidia-smi -L` to inspect physical indices (`--gpu` / `--gpus`) or UUIDs
 git -C "$HOME/sparseedit-track-h-v5" pull --ff-only
 
 # Verify checkout and frozen inputs on CPU
-bash track_h/run_h20.sh --gpus 4,5,6,7 --dry-run --check-inputs
+bash track_h/run_h20.sh --gpus 0,1,2,3,4,5,6,7 --dry-run --check-inputs
 
-# Formal multi-GPU run (6 model/resolution groups + H4 CPU scoring)
-bash track_h/run_h20.sh --gpus 4,5,6,7
+# Formal single-command full-evidence run (14 GPU shards across H1/H2/H3/H6/H7 + H4 CPU scoring)
+bash track_h/run_h20.sh --gpus 0,1,2,3,4,5,6,7
 
-# Short cal3 smoke run
-bash track_h/run_h20.sh --gpus 4,5,6 --run-mode cal3 --stages H1 H2 H3
+# Short cal3 validation across all stages (add --ncu for optional H5)
+bash track_h/run_h20.sh --gpus 0,1,2,3,4,5,6,7 --run-mode cal3 --stages H1 H2 H3 H6 H7
 ```
 
 In `--gpus` mode, idle GPUs in the specified list automatically pull the next
-pending `(model, resolution)` comparison group (`H2-1024`, `H1-1024`, `H2-1536`,
-`H2-768`, `H1-768`, `H3-1024`, plus optional `H5` with `--ncu`). Every group's
+pending comparison group or named shard (`H2-1024`, `H1-1024`, `H7-selector-1024`,
+`H6-flux-1024`, `H2-1536`, `H7-selector-768`, `H2-768`, `H1-768`, `H6-flux-768`,
+`H7-routing-768`, `H7-teacache-toca-768`, `H7-ras-regione-768`, `H3-1024`,
+`H6-qwen-768`, plus optional `H5` with `--ncu`). Every shard's
 calibration, baseline, and held-out requests stay bound to one physical GPU UUID
 under an exclusive lock, and `H4` verifies per-group UUIDs before sealing one
 combined receipt archive. Use `--gpu-wait-seconds` (default `300`) to configure
@@ -60,11 +62,13 @@ Transformers 5.5.3, and CUDA PyTorch with
 
 | Stage | Workload |
 |---|---|
-| H1 | Qwen 768/1024px, six fixed arms, online K+B on varlen Joint-CFG B=2, and a serial online control. Cal3 sessions replay the serial trajectory under eager and graph execution and measure one cold capture plus three hot requests. |
-| H2 | FLUX 768/1024/1536px fixed ladder with pack and pad64, plus online pack, online pad64, serial control, cold/hot sessions and idle prewarm at 768/1024px. |
-| H3 | LongCat 1024px fixed ladder and online K+B with serial CFG. |
+| H1 | Qwen 768/1024px, six fixed arms (plus cal3 masked Joint-CFG B=2 and 10%/35% direct controls), online K+B on varlen Joint-CFG B=2, and a serial online control. Cal3 sessions replay the serial trajectory under eager and graph execution and measure one cold capture plus three hot requests. |
+| H2 | FLUX 768/1024/1536px fixed ladder with pack and pad64 (plus cal3 dense CUDA graph and 10%/35% direct controls), plus online pack, online pad64, serial control, cold/hot sessions and idle prewarm at 768/1024px. |
+| H3 | LongCat 1024px fixed ladder (plus cal3 10%/35% direct and sparse_graph controls) and online K+B with serial CFG. |
 | H4 | Hopper-calibrated transfer with separate FLUX pack, FLUX pad64 and Qwen cal3 fits at 768/1024px. Scores 48 held-out online sources per route against the 5% MAPE threshold. |
 | H5 | Optional `--ncu` measurement of DRAM read/write and Tensor Core/SM utilization for Qwen direct and varlen at the same steady sparse step. The stage records skipped status when hardware counters are unavailable. |
+| H6 | Named shards (`qwen-768`, `flux-768`, `flux-1024`): Qwen C1 trajectory consistency diagnostics, FLUX 7-step cumulative breakdown, same-graph 2x2 (`raw/ready` x `per-layer/shared`), role boundary & refresh ablations, 12-request 3-budget alternating session policies, and isolated `paper_selector` + `SpecializedExecutionPlan` microbenchmark. |
+| H7 | Named shards (`teacache-toca-768`, `ras-regione-768`, `routing-768`, `selector-768`, `selector-1024`): matched FLUX external baselines (TeaCache, ToCa, true-CFG RAS, true-CFG RegionE), K-only vs Joint K+B routing controls (`cal3`-calibrated `k_mid` and deterministic assignment), and closed-loop online selector 4-connected-component curves across 10/20/35% budgets. |
 
 The default model directories under `/data7/homie/models` are `Qwen-Image-Edit`,
 `FLUX.1-Kontext-dev`, and `LongCat-Image-Edit`. Use `--qwen-model`, `--flux-model`,

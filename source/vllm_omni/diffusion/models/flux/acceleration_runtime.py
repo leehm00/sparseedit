@@ -52,6 +52,10 @@ def diffuse_with_flux_kontext_acceleration(
 ) -> torch.Tensor:
     """Run ToCa, RAS, RegionE, or SpotEdit without storing state on the model."""
 
+    if config.method in {"ras_cfg_compose", "regione_cfg_isolated"}:
+        from vllm_omni.diffusion.models.flux.cfg_ports_runtime import diffuse_cfg_port
+
+        return diffuse_cfg_port(**locals())
     grid_metadata = _validate_runtime(pipeline, config, latents, image_latents, latent_ids, do_true_cfg)
     if config.method == "regione" and callback_on_step_end is not None:
         raise ValueError("FLUX RegionE does not expose callbacks while the latent sequence is compact")

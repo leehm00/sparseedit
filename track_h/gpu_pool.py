@@ -16,11 +16,19 @@ from hopper_io import hashes, sha, write
 WORKLOAD_PRIORITY = {
     "H2-1024": 0,
     "H1-1024": 1,
-    "H2-1536": 2,
-    "H2-768": 3,
-    "H1-768": 4,
-    "H3-1024": 5,
-    "H5": 6,
+    "H7-selector-1024": 2,
+    "H6-flux-1024": 3,
+    "H2-1536": 4,
+    "H7-selector-768": 5,
+    "H2-768": 6,
+    "H1-768": 7,
+    "H6-flux-768": 8,
+    "H7-routing-768": 9,
+    "H7-teacache-toca-768": 10,
+    "H7-ras-regione-768": 11,
+    "H3-1024": 12,
+    "H6-qwen-768": 13,
+    "H5": 14,
 }
 
 
@@ -29,12 +37,24 @@ class GPUUnavailable(RuntimeError):
 
 
 def workloads(stages, include_ncu):
-    jobs = [
-        dict(name=f"{stage}-{side}", stage=stage, resolution=side)
-        for stage, scope in stages.items()
-        if stage != "H4"
-        for side in scope["resolutions"]
-    ]
+    jobs = []
+    for stage, scope in stages.items():
+        if stage == "H4":
+            continue
+        if "shards" in scope:
+            for entry in scope["shards"]:
+                jobs.append(
+                    dict(
+                        name=f"{stage}-{entry['key']}",
+                        stage=stage,
+                        resolution=entry["resolution"],
+                        shard_key=entry["key"],
+                        model=entry["model"],
+                    )
+                )
+        else:
+            for side in scope["resolutions"]:
+                jobs.append(dict(name=f"{stage}-{side}", stage=stage, resolution=side))
     if include_ncu:
         jobs.append(dict(name="H5", stage="H5", resolution=768))
     return sorted(jobs, key=lambda job: WORKLOAD_PRIORITY.get(job["name"], 99))
@@ -59,20 +79,24 @@ def _rewrite_session_entry(entry, relative):
 def collect_shards(out, stage, scope, records):
     directory = out / stage
     directory.mkdir(parents=True, exist_ok=True)
-    rows, sessions, shards = [], [], {}
+    named = "shards" in scope
+    rows, sessions, shards, summaries = [], [], {}, {}
     for job in records:
         side = job["resolution"]
-        relative = Path("shards") / str(side)
+        shard_id = job["shard_key"] if named else str(side)
+        relative = Path("shards") / shard_id
         shard = directory / relative
         completion = shard / "completion.json"
         if not completion.is_file():
             continue
         witness = json.loads(completion.read_text())
+        decl = witness.get("declared_scope", {})
         if (witness.get("gpu_uuid") != job.get("gpu_uuid")
                 or not job.get("gpu_uuid")
-                or witness.get("declared_scope", {}).get("resolutions") != [side]):
-            raise ValueError(f"incorrect shard binding for {stage}-{side}")
-        shards[str(side)] = dict(
+                or decl.get("resolutions") != [side]
+                or (named and decl.get("shard") != shard_id)):
+            raise ValueError(f"incorrect shard binding for {stage}-{shard_id}")
+        shards[shard_id] = dict(
             path=completion.relative_to(directory).as_posix(),
             sha256=sha(completion),
             gpu_uuid=job["gpu_uuid"],
@@ -82,22 +106,31 @@ def collect_shards(out, stage, scope, records):
         if requests_path.is_file():
             for row in json.loads(requests_path.read_text()):
                 if row["gpu_uuid"] != job["gpu_uuid"] or row["resolution"] != side:
-                    raise ValueError(f"incorrect request binding for {stage}-{side}")
+                    raise ValueError(f"incorrect request binding for {stage}-{shard_id}")
                 rows.append({**row, "png": (relative / row["png"]).as_posix()})
         sessions_path = shard / "sessions.json"
         if sessions_path.is_file():
             for entry in json.loads(sessions_path.read_text()):
                 sessions.append(_rewrite_session_entry(entry, relative))
+        summary_path = shard / "summary.json"
+        if summary_path.is_file():
+            summaries[shard_id] = json.loads(summary_path.read_text())
 
     write(directory / "requests.json", rows)
     if sessions:
         write(directory / "sessions.json", sessions)
+    if summaries:
+        write(directory / "summary.json", summaries)
 
-    expected_sides = {str(side) for side in scope["resolutions"]}
+    expected_keys = (
+        {entry["key"] for entry in scope["shards"]}
+        if named
+        else {str(side) for side in scope["resolutions"]}
+    )
     all_passed = (
         bool(records)
         and all(job.get("status") == "PASS" for job in records)
-        and set(shards) == expected_sides
+        and set(shards) == expected_keys
         and all(info["status"] == "PASS" for info in shards.values())
     )
     if all_passed:

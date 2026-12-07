@@ -4,6 +4,7 @@
 import argparse
 import atexit
 from datetime import datetime, timezone
+import gc
 import importlib
 import json
 import os
@@ -206,7 +207,9 @@ def qwen_dense(torch, pipeline, options, image, prompt, path, graph):
 
     def release_before_decode(original):
         def decode(*args, **kwargs):
-            graphs.clear()
+            if graphs:
+                graphs.clear()
+                torch.cuda.empty_cache()
             return original(*args, **kwargs)
         return decode
 
@@ -215,13 +218,19 @@ def qwen_dense(torch, pipeline, options, image, prompt, path, graph):
     torch.cuda.reset_peak_memory_stats()
     start = time.perf_counter()
     with patch(pipeline.transformer, "forward", decorate), patch(pipeline.vae, "decode", release_before_decode):
-        result = pipeline(image=image, prompt=prompt, negative_prompt=" ", **options)
+        try:
+            result = pipeline(image=image, prompt=prompt, negative_prompt=" ", **options)
+        finally:
+            graphs.clear()
     torch.cuda.synchronize()
     wall = (time.perf_counter() - start) * 1000
     if calls != 56:
         raise ValueError(f"expected 56 dense forwards, observed {calls}")
     check_no_foreign_cuda_process()
     result.images[0].save(path / "output.png")
+    del result
+    gc.collect()
+    torch.cuda.empty_cache()
     steps = [start.elapsed_time(end) for start, end in events]
     return wall, {**step_stats(["full"] * 28, steps),
                   "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
@@ -234,8 +243,9 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
     from track_h_qwen.frozen.qwen_image.sparseedit_native_runtime import QwenSparseEditConfig
 
     online = arm in ("online_kb", "online_serial", "forced_graph", "forced_eager", "forced_serial")
-    joint = arm in ("varlen_joint_cfg_b2", "online_kb", "forced_graph", "forced_eager")
+    joint = arm in ("varlen_joint_cfg_b2", "masked_joint_cfg_b2", "online_kb", "forced_graph", "forced_eager")
     graph = joint and arm != "forced_eager"
+    compact_attention = "masked" if arm == "masked_joint_cfg_b2" else "varlen"
     config = QwenSparseEditConfig(ratio=ratio)
     mode = "direct" if arm == "direct" else "ready"
     if online:
@@ -245,13 +255,16 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
         denoiser = H20QwenDenoiser(pipeline, config, variant=variant, forced=forced, session=session)
     else:
         denoiser = QwenSparseDenoiser(pipeline, config, mode=mode, freeze_text=joint or arm == "cond_persist_b1",
-                                      graph=graph, joint_cfg=joint)
+                                      graph=graph, joint_cfg=joint, compact_attention=compact_attention)
 
     def release_before_decode(original):
         def decode(*args, **kwargs):
             if denoiser.step != 27 or denoiser.branch_order:
                 raise ValueError("cache release preceded the final scheduler step")
             denoiser.release_context()
+            if session is None:
+                denoiser._graph_pool = None
+            torch.cuda.empty_cache()
             return original(*args, **kwargs)
         return decode
 
@@ -278,8 +291,10 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
     replays = metadata["graph_replays"]
     if graph:
         expected = {"joint": sparse_steps}
-        if metadata["compact_attention"] != "varlen" or not metadata["shared_graph_pool"]:
-            raise ValueError("Qwen did not use varlen attention with the shared graph pool")
+        if metadata["compact_attention"] != compact_attention or (
+            compact_attention == "varlen" and not metadata["shared_graph_pool"]
+        ):
+            raise ValueError(f"Qwen {arm} attention or shared pool differs: {metadata['compact_attention']}")
     else:
         expected = dict.fromkeys(replays, 0)
     if replays != expected:
@@ -302,8 +317,13 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
     indexed = dict(zip((i for i, action in enumerate(actions) if action != "reuse"), values))
     wall = metadata["native_request_wall_seconds"] * 1000
     measured_capture_ms = sum(max(0, indexed[step] - timing["sparse_step_ms"]) for step in capture_steps)
+    trace_out = result.trace
+    if session is None:
+        del denoiser, result
+        gc.collect()
+        torch.cuda.empty_cache()
     return wall, model_features(timing, wall, trials=len(capture_steps),
-                                capture_ms=measured_capture_ms), result.trace
+                                capture_ms=measured_capture_ms), trace_out
 
 
 def qwen(out, model, formal, resolutions):
@@ -333,8 +353,12 @@ def qwen(out, model, formal, resolutions):
         for split, ratio, cases, reps in sets:
             if split.startswith("online"):
                 arms = [*STAGES["H1"]["online_arms"], "online_serial"]
+            elif ratio == .1:
+                arms = ["direct", "cond_persist_b1", "varlen_joint_cfg_b2"]
             elif ratio != .2:
-                arms = ["varlen_joint_cfg_b2"]
+                arms = ["direct", "varlen_joint_cfg_b2"]
+            elif split == "cal3":
+                arms = [*STAGES["H1"]["fixed_arms"], "masked_joint_cfg_b2"]
             else:
                 arms = STAGES["H1"]["fixed_arms"]
             for rep in range(reps):
@@ -429,29 +453,40 @@ def qwen_session_case(torch, pipeline, out, side, case):
     observed = {}
     with Image.open(case["input_path"]) as raw, raw.convert("RGB").resize((side, side)) as image:
         session = {}
+        try:
+            def run(name, arm, *, forced=None, use_session=False):
+                target = root / name
+                target.mkdir(parents=True)
+                kwargs = dict(height=side, width=side, num_inference_steps=28, true_cfg_scale=4.0, guidance_scale=1.0,
+                              generator=torch.Generator(device="cuda").manual_seed(SEED))
+                wall, timing, trace = qwen_sparse(torch, pipeline, kwargs, image, case["instruction"], target,
+                                                  .2, arm, None, forced=forced, session=session if use_session else None)
+                observed[name] = {"request_wall_ms": wall, "png_sha256": sha(target / "output.png"), **timing}
+                return trace, read(target / "execution.json")
 
-        def run(name, arm, *, forced=None, use_session=False):
-            target = root / name
-            target.mkdir(parents=True)
-            kwargs = dict(height=side, width=side, num_inference_steps=28, true_cfg_scale=4.0, guidance_scale=1.0,
-                          generator=torch.Generator(device="cuda").manual_seed(SEED))
-            wall, timing, trace = qwen_sparse(torch, pipeline, kwargs, image, case["instruction"], target,
-                                              .2, arm, None, forced=forced, session=session if use_session else None)
-            observed[name] = {"request_wall_ms": wall, "png_sha256": sha(target / "output.png"), **timing}
-            return trace, read(target / "execution.json")
-
-        serial_path = out / str(side) / "online_cal3/k20/rep0" / case["case_tag"] / "online_serial"
-        serial_trace = load_qwen_trace(serial_path / "trace.json")
-        decisions = read(serial_path / "execution.json")["budget"]["steps"]
-        forced = list(zip(serial_trace.steps, decisions, strict=True))
-        serial, _ = run("forced_serial", "forced_serial", forced=forced)
-        eager, _ = run("forced_eager", "forced_eager", forced=forced)
-        cold, _ = run("cold", "forced_graph", forced=forced, use_session=True)
-        hot = [run(f"hot{index}", "forced_graph", forced=forced, use_session=True)[0]
-               for index in range(1, 4)]
-        if not all(fixed_mask_identity(applied, serial) for applied in (eager, cold, *hot)):
-            raise ValueError("Qwen forced cold/warm traces differ from their serial reference")
-        output_check = _verify_qwen_session_outputs(root, observed)
+            serial_path = out / str(side) / "online_cal3/k20/rep0" / case["case_tag"] / "online_serial"
+            serial_trace = load_qwen_trace(serial_path / "trace.json")
+            decisions = read(serial_path / "execution.json")["budget"]["steps"]
+            forced = list(zip(serial_trace.steps, decisions, strict=True))
+            serial, _ = run("forced_serial", "forced_serial", forced=forced)
+            eager, _ = run("forced_eager", "forced_eager", forced=forced)
+            cold, _ = run("cold", "forced_graph", forced=forced, use_session=True)
+            hot = [run(f"hot{index}", "forced_graph", forced=forced, use_session=True)[0]
+                   for index in range(1, 4)]
+            if not all(fixed_mask_identity(applied, serial) for applied in (eager, cold, *hot)):
+                raise ValueError("Qwen forced cold/warm traces differ from their serial reference")
+            output_check = _verify_qwen_session_outputs(root, observed)
+        finally:
+            for plan in session.get("templates", {}).values():
+                plan.graphs.clear()
+                plan.outputs.clear()
+            if isinstance(session.get("templates"), dict):
+                session["templates"].clear()
+            if session.get("arena") is not None:
+                session["arena"].reset_request()
+            session.clear()
+            gc.collect()
+            torch.cuda.empty_cache()
     summary = session_summary(observed["forced_eager"], observed["cold"], [observed[f"hot{i}"] for i in range(1, 4)])
     return {"model": "qwen", "resolution": side, "source_id": case["source_pixel_sha256"],
             "case_tag": case["case_tag"], "arm": "online_kb", "protocol": "forced matched online trajectory",
@@ -467,7 +502,7 @@ def checkpoint(out, name, value):
 def flux_options(ratio, arm, trace, *, collect=False):
     from h2_runtime.controls import protocol
 
-    if arm == "dense":
+    if arm in ("dense", "dense_graph"):
         return "dense", {"sparseedit_return_metadata": True}
     native = {"direct": "direct_eager", "standard_fastops": "standard_fastops_eager",
               "trace_witness": "direct_eager"}.get(arm, "full")
@@ -488,10 +523,18 @@ def flux_options(ratio, arm, trace, *, collect=False):
     return "sparseedit", options
 
 
-def run_flux_case(worker, target, case, side, ratio, arm, trace, *, collect=False):
+def run_flux_case(
+    worker, target, case, side, ratio, arm, trace, *,
+    collect=False, options_override=None, method_override=None, check_batched_graph=None,
+):
     from h2_runtime.flux_native import run_native, validate_trace
 
-    method, options = flux_options(ratio, arm, trace, collect=collect)
+    if options_override is not None:
+        method = method_override or "sparseedit"
+        options = dict(options_override)
+    else:
+        method, options = flux_options(ratio, arm, trace, collect=collect)
+    batched_check = (arm in FLUX_CAP) if check_batched_graph is None else bool(check_batched_graph)
     result = run_native(worker, case["input_path"], case["instruction"], side, method, options,
                         output=target / "output.png")
     metadata = result["runtime_metadata"]
@@ -509,7 +552,18 @@ def run_flux_case(worker, target, case, side, ratio, arm, trace, *, collect=Fals
     if collect:
         payload = validate_trace(metadata["fixed_mask_trace"], side, ratio)
         write(target / "trace.json", payload)
-    if arm == "dense":
+    if arm == "dense_graph":
+        dg = metadata.get("dense_graph") or {}
+        if dg.get("active") is not True or dg.get("request_replays") != {"positive": 28, "negative": 28}:
+            raise ValueError(f"FLUX dense_graph did not replay 28 positive and 28 negative steps: {dg}")
+        return wall, {
+            "full_steps": 28,
+            "sparse_steps": 0,
+            "reuse_steps": 0,
+            "dense_graph_captured": bool(dg.get("request_captured")),
+            **memory,
+        }, metadata
+    if arm == "dense" or method == "dense":
         if metadata["summary"]["dense_steps"] != 28:
             raise ValueError("FLUX Dense omitted full steps")
         return wall, {"full_steps": 28, "sparse_steps": 0, "reuse_steps": 0, **memory}, metadata
@@ -523,10 +577,10 @@ def run_flux_case(worker, target, case, side, ratio, arm, trace, *, collect=Fals
         ]})
     timing = metadata["timing"]
     capture_steps = set(timing.get("capture_step_indices", ()))
-    if arm in FLUX_CAP and not capture_steps:
+    if batched_check and not capture_steps:
         capture_steps = {i for i, row in enumerate(steps) if row.get("graph_captured")}
     values = [1000 * val for val in timing["step_forward_device_seconds"]]
-    if arm in FLUX_CAP and not capture_steps and any(
+    if batched_check and not capture_steps and any(
         branch.get("warmup_trials") for branch in metadata["run_config"]["graph"]["branches"].values()
     ):
         capture_steps = {actions.index("sparse")}
@@ -539,7 +593,7 @@ def run_flux_case(worker, target, case, side, ratio, arm, trace, *, collect=Fals
             (row["phase"], row.get("indices")) for row in expected["steps"]
         ]:
             raise ValueError("FLUX fixed trace changed")
-    if arm in FLUX_CAP:
+    if batched_check:
         graph = cfg["graph"]
         if graph["cfg_execution"] != "batched" or graph["total_replays"] != stats["sparse_steps"]:
             raise ValueError(
@@ -654,7 +708,12 @@ def flux(out, model, formal, resolutions):
             if formal:
                 sets.append(("heldout", .2, test, 2))
             for split, ratio, cases, reps in sets:
-                arms = plan["fixed_arms"] if ratio == .2 else ["sparseedit_pack", "sparseedit_pad64"]
+                if split == "cal3" and ratio != .2:
+                    arms = ["direct", "sparseedit_pack", "sparseedit_pad64"]
+                elif ratio == .2:
+                    arms = plan["fixed_arms"]
+                else:
+                    arms = ["sparseedit_pack", "sparseedit_pad64"]
                 for rep in range(reps):
                     for case in second_order(cases, rep):
                         tag = case["case_tag"]
@@ -671,6 +730,15 @@ def flux(out, model, formal, resolutions):
                             wall, timing, _ = run_flux_case(worker, target, case, side, ratio, arm, trace)
                             rows.append(record(target, case=case, side=side, split=split, ratio=ratio, rep=rep,
                                                arm=arm, wall=wall, timing=timing, out=out))
+        with native_worker(model, dense_graph=True, **common) as worker:
+            warmup_target = out / "warmup_dense_graph" / str(side)
+            warmup_target.mkdir(parents=True, exist_ok=True)
+            run_flux_case(worker, warmup_target, cal[0], side, .2, "dense_graph", None)
+            for case in cal:
+                target = cell(out, side, "cal3", .2, 0, case["case_tag"], "dense_graph")
+                wall, timing, _ = run_flux_case(worker, target, case, side, .2, "dense_graph", None)
+                rows.append(record(target, case=case, side=side, split="cal3", ratio=.2, rep=0,
+                                   arm="dense_graph", wall=wall, timing=timing, out=out))
         if side in plan["online_resolutions"]:
             with native_worker(model, paper_budget=True, paper_joint=True, **common) as worker:
                 online_sets = [("online_cal3", cal, 1)]
@@ -733,20 +801,27 @@ def longcat(out, model, formal):
     write(out / "model.json", base.verify_model(model, contract))
     write(out / "environment.json", base.verify_environment(contract))
     rows = []
-    sets = [("cal3", cal, 1), ("online_cal3", cal, 1)]
+    sets = [
+        ("cal3", .2, cal, 1, STAGES["H3"]["fixed_arms"]),
+        ("cal3", .1, cal, 1, ["direct", "sparse_graph"]),
+        ("cal3", .35, cal, 1, ["direct", "sparse_graph"]),
+        ("online_cal3", .2, cal, 1, STAGES["H3"]["online_arms"]),
+    ]
     if formal:
-        sets.extend([("heldout", test, 2), ("online_heldout", test, 2)])
+        sets.extend([
+            ("heldout", .2, test, 2, STAGES["H3"]["fixed_arms"]),
+            ("online_heldout", .2, test, 2, STAGES["H3"]["online_arms"]),
+        ])
     with base.open_model(torch, model, contract) as (pipeline, resident):
         write(out / "placement.json", resident)
-        for split, cases, reps in sets:
+        for split, ratio, cases, reps, arms in sets:
             online = split.startswith("online")
-            arms = STAGES["H3"]["online_arms" if online else "fixed_arms"]
             for rep in range(reps):
                 for case in second_order(cases, rep):
                     fixed = None
                     digests = set()
                     for arm in arms:
-                        target = cell(out, 1024, split, .2, rep, case["case_tag"], arm)
+                        target = cell(out, 1024, split, ratio, rep, case["case_tag"], arm)
                         check_no_foreign_cuda_process()
                         torch.cuda.reset_peak_memory_stats()
                         if arm.startswith("dense"):
@@ -754,7 +829,7 @@ def longcat(out, model, formal):
                             image.save(target / "output.png")
                         else:
                             denoiser = LongCatSparseDenoiser(
-                                pipeline, LongCatSparseEditConfig(ratio=.2),
+                                pipeline, LongCatSparseEditConfig(ratio=ratio),
                                 mode="direct" if arm == "direct" else "ready",
                                 graph=arm in ("sparse_graph", "online_kb"), graph_fallback=False, online=online,
                             )
@@ -782,7 +857,7 @@ def longcat(out, model, formal):
                         timing.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                                       peak_reserved_bytes=torch.cuda.max_memory_reserved())
                         check_no_foreign_cuda_process()
-                        rows.append(record(target, case=case, side=1024, split=split, ratio=.2, rep=rep,
+                        rows.append(record(target, case=case, side=1024, split=split, ratio=ratio, rep=rep,
                                            arm=arm, wall=wall * 1000, timing=timing, out=out))
                     if not online and len(digests) != 1:
                         raise ValueError("paired LongCat sparse controls differ at the PNG level")
@@ -790,6 +865,57 @@ def longcat(out, model, formal):
 
 
 def execute(args, out):
+    if args.stage in ("H6", "H7"):
+        entries = STAGES[args.stage]["shards"]
+        if args.shard is not None:
+            entry = next(e for e in entries if e["key"] == args.shard)
+            model_path = (
+                args.model
+                or (args.qwen_model if entry["model"] == "qwen" else args.flux_model)
+            )
+            if model_path is None:
+                raise ValueError(f"{args.stage} shard {args.shard} requires --model")
+            if args.stage == "H6":
+                from h6_ablations import execute_h6
+
+                return execute_h6(entry["key"], out, model_path, args.mode == "formal")
+            from h7_baselines import execute_h7
+
+            return execute_h7(entry["key"], out, model_path, args.mode == "formal")
+
+        rows, summaries = [], {}
+        for entry in entries:
+            if args.resolution is not None and entry["resolution"] != args.resolution:
+                continue
+            model_path = (
+                args.qwen_model if entry["model"] == "qwen" else (args.flux_model or args.model)
+            )
+            if model_path is None:
+                raise ValueError(f"{args.stage} shard {entry['key']} requires model path")
+            shard_out = out / "shards" / entry["key"]
+            if args.stage == "H6":
+                from h6_ablations import execute_h6
+
+                status = execute_h6(entry["key"], shard_out, model_path, args.mode == "formal")
+            else:
+                from h7_baselines import execute_h7
+
+                status = execute_h7(entry["key"], shard_out, model_path, args.mode == "formal")
+            if status != "PASS":
+                return status
+            req_path = shard_out / "requests.json"
+            if req_path.is_file():
+                rel = Path("shards") / entry["key"]
+                for row in read(req_path):
+                    rows.append({**row, "png": (rel / row["png"]).as_posix()})
+            sum_path = shard_out / "summary.json"
+            if sum_path.is_file():
+                summaries[entry["key"]] = read(sum_path)
+        write(out / "requests.json", rows)
+        if summaries:
+            write(out / "summary.json", summaries)
+        return "PASS"
+
     resolutions = ([args.resolution] if args.resolution is not None
                    else STAGES[args.stage]["resolutions"])
     if args.stage == "H1":
@@ -816,8 +942,11 @@ def main():
     parser.add_argument("stage", choices=(*STAGES, "H5"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--qwen-model", type=Path)
+    parser.add_argument("--flux-model", type=Path)
     parser.add_argument("--mode", required=True, choices=("cal3", "formal"))
     parser.add_argument("--resolution", type=int)
+    parser.add_argument("--shard")
     parser.add_argument("--stage-dir", type=Path)
     args = parser.parse_args()
     if args.stage == "H5":
@@ -826,7 +955,17 @@ def main():
         status = run(args.model, args.stage_dir or args.output / args.stage, os.environ.copy())
         return 0 if status in ("PASS", "SKIPPED") else 1
     scope = STAGES[args.stage].copy()
-    if args.resolution is not None:
+    if "shards" in scope and args.shard is not None:
+        matched = [entry for entry in scope["shards"] if entry["key"] == args.shard]
+        if not matched:
+            parser.error(f"unsupported shard {args.shard} for {args.stage}")
+        entry = matched[0]
+        if args.resolution is not None and args.resolution != entry["resolution"]:
+            parser.error("shard resolution does not match --resolution")
+        scope["shard"] = entry["key"]
+        scope["resolutions"] = [entry["resolution"]]
+        scope["model"] = entry["model"]
+    elif args.resolution is not None:
         if args.resolution not in scope["resolutions"] or args.stage == "H4":
             parser.error("unsupported stage resolution")
         scope["resolutions"] = [args.resolution]

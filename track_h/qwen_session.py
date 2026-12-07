@@ -6,6 +6,14 @@ from track_h_qwen.frozen.qwen_image.sparseedit_native_pipeline import QwenSparse
 from track_h_qwen.frozen.qwen_image.sparseedit_native_runtime import QwenCacheArena
 
 
+def _check_session_branch(arena, name, length, mask):
+    if arena.lengths[name] != length:
+        raise ValueError("Qwen session prompt lengths changed")
+    saved = arena.masks[name]
+    if (saved is None) != (mask is None) or (mask is not None and not torch.equal(saved, mask)):
+        raise ValueError("Qwen session attention mask changed")
+
+
 class H20QwenDenoiser(QwenSparseDenoiser):
     def __init__(self, pipeline, config, *, variant, forced=None, session=None):
         graph = variant == "graph"
@@ -18,26 +26,37 @@ class H20QwenDenoiser(QwenSparseDenoiser):
         self.finite = []
 
     def _transformer_call(self, *args, **kwargs):
-        if self.eager_joint or self.session is not None:
+        has_saved_arena = bool(self.session and "arena" in self.session)
+        if has_saved_arena:
+            if self.step == -1 and not self.branch_order:
+                arena = self.session["arena"]
+                _check_session_branch(
+                    arena,
+                    "positive",
+                    kwargs["encoder_hidden_states"].shape[1],
+                    kwargs.get("encoder_hidden_states_mask"),
+                )
+                arena._calibrated.clear()
+                self.arena = arena
+                self.compact_templates = self.session["templates"]
+                self._graph_pool = self.session["pool"]
+            elif self.step == 0 and len(self.branch_order) == 1:
+                _check_session_branch(
+                    self.arena,
+                    "negative",
+                    kwargs["encoder_hidden_states"].shape[1],
+                    kwargs.get("encoder_hidden_states_mask"),
+                )
+        elif self.eager_joint or self.session is not None:
             if self.step == -1:
                 self.conditions = {}
             if self.step in (-1, 0) and len(self.branch_order) < 2:
                 if self.step == 0 and not self.branch_order:
                     masks = {name: value[1] for name, value in self.conditions.items()}
                     lengths = {name: value[0] for name, value in self.conditions.items()}
-                    if self.session and "arena" in self.session:
-                        self.arena = self.session["arena"]
-                        if self.arena.lengths != lengths:
-                            raise ValueError("Qwen session prompt lengths changed")
-                        for name, mask in masks.items():
-                            saved = self.arena.masks[name]
-                            if (saved is None) != (mask is None) or mask is not None and not torch.equal(saved, mask):
-                                raise ValueError("Qwen session attention mask changed")
-                        self.arena._calibrated.clear()
-                        self.compact_templates = self.session["templates"]
-                        self._graph_pool = self.session["pool"]
-                    else:
-                        self.arena = QwenCacheArena(masks, lengths)
+                    self.arena = QwenCacheArena(masks, lengths)
+                    for state in self.branches.values():
+                        state.cache.reset_request()
                 elif len(self.branch_order) == (0 if self.step == -1 else 1):
                     self.conditions["positive" if self.step == -1 else "negative"] = (
                         kwargs["encoder_hidden_states"].shape[1], kwargs.get("encoder_hidden_states_mask"),
@@ -69,4 +88,11 @@ class H20QwenDenoiser(QwenSparseDenoiser):
         if self.session is None:
             super().release_context()
         else:
+            self.graph_buffers.clear()
+            self._joint_prediction = None
+            self.conditions = {}
+            for branch in self.branches.values():
+                branch.pending = None
+                branch.cache.reset_request()
+            self.history.velocities.clear()
             self.session.update(arena=self.arena, templates=self.compact_templates, pool=self._graph_pool)
