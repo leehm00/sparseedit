@@ -949,6 +949,8 @@ class WorkerProc:
             return [status]
 
         world_size = torch.distributed.get_world_size()
+        if world_size == 1:
+            return [status]
         statuses: list[dict[str, Any] | None] = [None] * world_size
         torch.distributed.all_gather_object(statuses, status)
         missing_ranks = [rank for rank, rank_status in enumerate(statuses) if rank_status is None]
@@ -1052,7 +1054,7 @@ class WorkerProc:
         while self._running:
             msg = None
             try:
-                msg = self.mq.dequeue(timeout=1.0)
+                msg = self.mq.dequeue(timeout=0.02)
             except Exception:
                 if self.wake_event and self.wake_event.is_set():
                     self.wake_event.clear()

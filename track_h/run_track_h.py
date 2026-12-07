@@ -158,6 +158,7 @@ def _stage_env(assets, cuda_visible):
         "DIFFUSION_ATTENTION_BACKEND": "TORCH_SDPA",
         "PYTHONPATH": str(ROOT / "source"),
         "SPARSEEDIT_H20_ASSETS": str(assets),
+        "TOKENIZERS_PARALLELISM": "false",
     }
     env.pop("MASTER_PORT", None)
     return env
@@ -179,18 +180,32 @@ def _failure_excerpt(log_path, completion_data=None, max_lines=45):
     text = ""
     if log_path.is_file():
         text = log_path.read_text(encoding="utf-8", errors="replace")
-    if not text.strip():
-        tb = (completion_data or {}).get("traceback")
-        if isinstance(tb, str) and tb.strip():
-            text = tb
-    if not text.strip():
-        reason = (completion_data or {}).get("reason")
-        if isinstance(reason, str) and reason.strip():
-            text = reason
+    tb = (completion_data or {}).get("traceback")
+    reason = (completion_data or {}).get("reason")
+    if not text.strip() and isinstance(tb, str) and tb.strip():
+        text = tb
+    if not text.strip() and isinstance(reason, str) and reason.strip():
+        text = reason
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if not lines:
         return "", None
-    return "\n".join(lines[-max_lines:]), lines[-1].strip()
+    summary = None
+    if isinstance(tb, str) and tb.strip():
+        tb_lines = [line.strip() for line in tb.splitlines() if line.strip()]
+        if tb_lines:
+            summary = tb_lines[-1]
+    elif isinstance(reason, str) and reason.strip():
+        summary = reason.strip()
+    if not summary:
+        for line in reversed(lines):
+            stripped = line.strip()
+            if "resource_tracker.py:" in stripped or stripped.startswith("warnings.warn("):
+                continue
+            summary = stripped
+            break
+        if not summary:
+            summary = lines[-1].strip()
+    return "\n".join(lines[-max_lines:]), summary
 
 
 def _print_failure(prefix, name, status, returncode, log_path, excerpt):

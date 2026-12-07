@@ -3,6 +3,7 @@ import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
+import queue
 import sys
 import threading
 import time
@@ -372,3 +373,151 @@ def test_diffusion_worker_result_mq_lock_and_async_timeout(monkeypatch):
 
     assert not overlap
     assert len(delivered) == 24
+
+    import torch
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+
+    def fail_all_gather(*_args, **_kwargs):
+        raise AssertionError("all_gather_object should not run when world_size == 1")
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fail_all_gather)
+    assert proc._gather_rpc_rank_statuses({"ok": True}) == [{"ok": True}]
+
+
+def test_multiproc_executor_result_pump_no_toctou_race(monkeypatch):
+    source_dir = str(Path(__file__).resolve().parents[2] / "source")
+    if source_dir not in sys.path:
+        sys.path.insert(0, source_dir)
+
+    from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
+    from vllm_omni.diffusion.executor import multiproc_executor as me
+
+    executor = object.__new__(me.MultiprocDiffusionExecutor)
+    executor._futures_lock = threading.RLock()
+    executor._output_futures = {}
+    executor._completed_outputs = {}
+    executor._batch_split_map = {}
+    executor._rpc_futures = {}
+    executor._sync_result_buffer = queue.Queue()
+    executor._pump_stop = threading.Event()
+    executor._is_failed = False
+
+    timeouts = []
+    messages = [
+        AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY,
+            async_output_id="aid-1",
+            output=DiffusionOutput(output="ok"),
+        )
+    ]
+
+    class FakeResultMQ:
+        def dequeue(self, timeout=None):
+            timeouts.append(timeout)
+            if messages:
+                return messages.pop(0)
+            executor._pump_stop.set()
+            raise TimeoutError
+
+    executor._result_mq = FakeResultMQ()
+
+    holder = {}
+    registered = threading.Event()
+    waiter_errors = []
+
+    def waiter_worker():
+        try:
+            holder["fut"] = executor.wait_output_ready("aid-1")
+        except BaseException as exc:  # pragma: no cover - defensive capture
+            waiter_errors.append(exc)
+        finally:
+            registered.set()
+
+    wait_thread = threading.Thread(target=waiter_worker)
+
+    def racing_unpack(_output):
+        # Force wait_output_ready() to run while unpack happens outside _futures_lock.
+        wait_thread.start()
+        assert registered.wait(timeout=2.0)
+
+    monkeypatch.setattr(me, "unpack_diffusion_output_shm", racing_unpack)
+
+    executor._result_pump()
+    wait_thread.join(timeout=2.0)
+
+    assert not waiter_errors
+    assert all(t is not None and t <= 0.05 for t in timeouts)
+    assert holder["fut"].result(timeout=2.0).output == "ok"
+    assert "aid-1" not in executor._completed_outputs
+    assert "aid-1" not in executor._output_futures
+
+
+def test_qwen_session_output_check_enforces_hot_bit_exact_and_1lsb_cold_bound(tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    def write_case(arrays):
+        root = tmp_path / "case"
+        observed = {}
+        for name, arr in arrays.items():
+            out_path = root / name / "output.png"
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(arr, mode="RGB").save(out_path)
+            observed[name] = {"png_sha256": hashlib.sha256(out_path.read_bytes()).hexdigest()}
+        return root, observed
+
+    base = np.full((16, 16, 3), 100, dtype=np.uint8)
+    root, observed = write_case({"cold": base, "hot1": base, "hot2": base, "hot3": base})
+    exact = run_stage._verify_qwen_session_outputs(root, observed)
+    assert exact == {
+        "hot_bit_exact": True,
+        "cold_hot_exact_sha": True,
+        "cold_hot_max_abs_diff": 0,
+        "cold_hot_mean_abs_diff": 0.0,
+        "cold_hot_nonzero_channels": 0,
+    }
+
+    cold_lsb = base.copy()
+    cold_lsb[0, 0, :3] = 101
+    cold_lsb[0, 1, 0] = 99
+    root, observed = write_case({"cold": cold_lsb, "hot1": base, "hot2": base, "hot3": base})
+    lsb = run_stage._verify_qwen_session_outputs(root, observed)
+    assert lsb["hot_bit_exact"] is True
+    assert lsb["cold_hot_exact_sha"] is False
+    assert lsb["cold_hot_max_abs_diff"] == 1
+    assert lsb["cold_hot_nonzero_channels"] == 4
+
+    hot_drift = base.copy()
+    hot_drift[0, 0, 0] = 101
+    root, observed = write_case({"cold": base, "hot1": base, "hot2": hot_drift, "hot3": base})
+    with pytest.raises(ValueError, match="hot graph reuse"):
+        run_stage._verify_qwen_session_outputs(root, observed)
+
+    cold_big = base.copy()
+    cold_big[0, 0, 0] = 102
+    root, observed = write_case({"cold": cold_big, "hot1": base, "hot2": base, "hot3": base})
+    with pytest.raises(ValueError, match="max_abs_diff=2"):
+        run_stage._verify_qwen_session_outputs(root, observed)
+
+
+def test_failure_excerpt_skips_resource_tracker_warning_noise(tmp_path):
+    log_path = tmp_path / "H2-768.log"
+    log_path.write_text(
+        "Traceback (most recent call last):\n"
+        "RuntimeError: Orchestrator initialization failed:\n"
+        "/usr/lib/python3.12/multiprocessing/resource_tracker.py:224: UserWarning: "
+        "resource_tracker: There appear to be 5 leaked shared_memory objects to clean up at shutdown\n"
+        "warnings.warn('resource_tracker: There appear to be %d '\n"
+    )
+    excerpt, summary = run_track_h._failure_excerpt(log_path)
+    assert "RuntimeError: Orchestrator initialization failed:" in excerpt
+    assert summary == "RuntimeError: Orchestrator initialization failed:"
+
+    _, tb_summary = run_track_h._failure_excerpt(
+        log_path,
+        {"traceback": "Traceback (most recent call last):\nValueError: boom\n"},
+    )
+    assert tb_summary == "ValueError: boom"
+    assert run_track_h._stage_env(tmp_path, "GPU-abc")["TOKENIZERS_PARALLELISM"] == "false"

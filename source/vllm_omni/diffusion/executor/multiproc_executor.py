@@ -697,7 +697,7 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
         """
         while not self._pump_stop.is_set():
             try:
-                msg = self._result_mq.dequeue(timeout=1.0)
+                msg = self._result_mq.dequeue(timeout=0.02)
             except TimeoutError:
                 if self._is_failed:
                     break
@@ -751,33 +751,29 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
                             else:
                                 self._completed_outputs[per_req_id] = fut
                 else:
+                    unpacked_error: Exception | None = None
+                    if msg.error:
+                        unpacked_error = RuntimeError(msg.error)
+                    else:
+                        try:
+                            unpack_diffusion_output_shm(msg.output)
+                        except Exception as e:
+                            logger.exception("SHM unpack failed in result pump")
+                            unpacked_error = e
                     with self._futures_lock:
                         fut = self._output_futures.pop(batch_id, None) if batch_id else None
-                    if fut is not None and not fut.done():
-                        if msg.error:
-                            fut.set_exception(RuntimeError(msg.error))
-                        else:
-                            try:
-                                unpack_diffusion_output_shm(msg.output)
-                            except Exception as e:
-                                logger.exception("SHM unpack failed in result pump")
-                                fut.set_exception(e)
-                                continue
-                            fut.set_result(msg.output)
-                    elif batch_id:
-                        fut = concurrent.futures.Future()
-                        if msg.error:
-                            fut.set_exception(RuntimeError(msg.error))
-                        else:
-                            try:
-                                unpack_diffusion_output_shm(msg.output)
-                            except Exception as e:
-                                logger.exception("SHM unpack failed in result pump (cached)")
-                                fut.set_exception(e)
+                        if fut is not None and not fut.done():
+                            if unpacked_error is not None:
+                                fut.set_exception(unpacked_error)
                             else:
                                 fut.set_result(msg.output)
-                        with self._futures_lock:
-                            self._completed_outputs[batch_id] = fut
+                        elif batch_id:
+                            cached_fut: concurrent.futures.Future = concurrent.futures.Future()
+                            if unpacked_error is not None:
+                                cached_fut.set_exception(unpacked_error)
+                            else:
+                                cached_fut.set_result(msg.output)
+                            self._completed_outputs[batch_id] = cached_fut
 
     def _next_rpc_id(self) -> str:
         with self._rpc_id_lock:
