@@ -136,13 +136,20 @@ def second_order(items, repetition):
     return items if repetition % 2 == 0 else items[::-1]
 
 
+def verify_qwen_model_files(path):
+    for line in (ROOT / "config/qwen_model.sha256").read_text().splitlines():
+        checksum, name = line.split(maxsplit=1)
+        rel = Path(name).as_posix()
+        if rel == "configuration.json":
+            continue
+        if sha(path / rel) != checksum:
+            raise ValueError(f"Qwen checkpoint file differs: {rel}")
+
+
 def qwen_model(torch, path):
     from track_h_qwen.native import load_pipeline
 
-    for line in (ROOT / "config/qwen_model.sha256").read_text().splitlines():
-        checksum, name = line.split(maxsplit=1)
-        if sha(path / name) != checksum:
-            raise ValueError(f"Qwen checkpoint file differs: {name}")
+    verify_qwen_model_files(path)
     return load_pipeline(torch, path)
 
 

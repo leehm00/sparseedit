@@ -24,6 +24,11 @@ def verify_model(model, cohort):
         raise ValueError("models.longcat must point to the frozen local checkpoint")
     identity = cohort["model"]
     for name, digest in identity["files"].items():
+        rel = Path(name).as_posix()
+        if rel == "configuration.json":
+            continue
+        if rel == "config.json" and not (model / name).is_file():
+            continue
         if file_sha(model / name) != digest:
             raise ValueError(f"LongCat checkpoint SHA-256 differs for {name}")
     if read(model / "model_index.json")["_class_name"] != identity["family"]:

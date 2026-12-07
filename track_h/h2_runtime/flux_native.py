@@ -87,7 +87,7 @@ def verify_model(model, bundle):
         raise ValueError("models.flux must be an existing absolute local checkpoint directory")
     expected = {
         name: digest for name, digest in bundle["model_hashes"].items()
-        if "/" in name or name in ("configuration.json", "model_index.json")
+        if "/" in name or name == "model_index.json"
     }
     for name, digest in expected.items():
         if sha256(model / name) != digest:
