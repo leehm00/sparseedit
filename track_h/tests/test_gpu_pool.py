@@ -402,3 +402,44 @@ def test_gpu_pool_end_to_end_shards_h4_and_uuid_tamper_gate(tmp_path, monkeypatc
         (stage_dir / "completion.json").write_text(json.dumps(comp))
     unsharded_verdict = score_h20_v5.score_h4(unsharded, ROOT / "config/roofline_summary_v2.json")
     assert unsharded_verdict["status"] == "BLOCKED"
+
+
+def test_gpu_pool_prints_failure_traceback_and_log_path(tmp_path, monkeypatch, capsys):
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    fake_here = tmp_path / "fake_track_h"
+    fake_here.mkdir()
+    fake_stage = fake_here / "run_stage.py"
+    fake_stage.write_text(
+        "#!/usr/bin/env python3\n"
+        "raise ValueError('synthetic H20 failure: diffusers mismatch')\n"
+    )
+    fake_stage.chmod(0o755)
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    out = tmp_path / "failed_pool"
+
+    @contextmanager
+    def fake_prepared_assets(_root, _dataset, _supplied=None):
+        yield assets, {"origin": "fixture", "png_files": 0}
+
+    monkeypatch.setattr(run_track_h, "HERE", fake_here)
+    monkeypatch.setattr(run_track_h, "LOCK_ROOT", locks)
+    monkeypatch.setattr(run_track_h, "inspect_package", lambda: "0" * 64)
+    monkeypatch.setattr(run_track_h, "prepared_assets", fake_prepared_assets)
+    monkeypatch.setattr(run_track_h, "check_device", lambda uuid: {
+        "uuid": uuid, "index": 4, "name": "NVIDIA H20",
+        "total_mib": 97871, "free_mib": 96000, "driver": "550.0",
+    })
+    monkeypatch.setattr(h20, "available_devices", lambda: {4: GPU4})
+    monkeypatch.setattr(h20, "cuda_probe", lambda uuid, log: {"gpu_uuid": uuid})
+
+    rc = run_track_h.main(["--gpus", "4", "--stages", "H3", "--output", str(out)])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert f"[pool] Output directory: {out.resolve()}" in captured.out
+    assert "H3-1024.log" in captured.err
+    assert "synthetic H20 failure: diffusers mismatch" in captured.err
+    report = json.loads((out / "report.json").read_text())
+    assert "synthetic H20 failure: diffusers mismatch" in report["workloads"]["H3-1024"]["error_summary"]

@@ -135,7 +135,7 @@ def collect_shards(out, stage, scope, records):
     )
 
 
-def run_pool(jobs, devices, lease_gpu, start, complete, progress, wait_seconds, *, poll_seconds=5.0):
+def run_pool(jobs, devices, lease_gpu, start, complete, progress, wait_seconds, *, poll_seconds=1.0):
     pending = deque(jobs)
     device_map = dict(devices)
     active = {}

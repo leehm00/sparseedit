@@ -162,11 +162,39 @@ def _stage_env(assets, cuda_visible):
     return env
 
 
+def _failure_excerpt(log_path, completion_data=None, max_lines=25):
+    text = ""
+    tb = (completion_data or {}).get("traceback")
+    if isinstance(tb, str) and tb.strip():
+        text = tb
+    elif log_path.is_file():
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        reason = (completion_data or {}).get("reason")
+        if isinstance(reason, str) and reason.strip():
+            text = reason
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return "", None
+    return "\n".join(lines[-max_lines:]), lines[-1].strip()
+
+
+def _print_failure(prefix, name, status, returncode, log_path, excerpt):
+    print(
+        f"[{prefix}] ERROR {name} -> {status} (exit={returncode}, log={log_path})",
+        file=sys.stderr,
+        flush=True,
+    )
+    if excerpt:
+        print(excerpt, file=sys.stderr, flush=True)
+
+
 def run(args, stages, plan, assets):
     import h20
     from hopper_io import seal_result, sha, write
 
     out = _prepare_output(args.output)
+    print(f"[track_h] Output directory: {out}", flush=True)
     receipt = {"kind": "sparseedit-track-h-single-gpu-v5", "status": "FAILED", "started_utc": now(),
                "plan": plan, "environment": h20.environment(), "stages": {}}
     start = perf_counter()
@@ -181,7 +209,9 @@ def run(args, stages, plan, assets):
             }
             for stage in stages:
                 begin = perf_counter()
-                with (out / f"{stage}.log").open("x") as log:
+                log_path = out / f"{stage}.log"
+                print(f"[track_h] START {stage}", flush=True)
+                with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
                     if stage != "H4":
@@ -190,10 +220,22 @@ def run(args, stages, plan, assets):
                     result = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
                 path = out / stage / "completion.json"
                 data = json.loads(path.read_text()) if path.is_file() else {}
-                receipt["stages"][stage] = {
-                    "status": data.get("status", "FAILED"), "exit_code": result.returncode,
-                    "wall_seconds": perf_counter() - begin, "completion_sha256": sha(path) if data else None,
+                status = data.get("status", "FAILED")
+                wall_seconds = perf_counter() - begin
+                print(f"[track_h] DONE  {stage} -> {status} ({wall_seconds:.1f}s)", flush=True)
+                stage_entry = {
+                    "status": status, "exit_code": result.returncode,
+                    "wall_seconds": wall_seconds, "completion_sha256": sha(path) if data else None,
                 }
+                if status != "PASS" or result.returncode != 0:
+                    excerpt, summary = _failure_excerpt(log_path, data)
+                    if not excerpt and stage == "H4" and (out / "H4" / "prediction.json").is_file():
+                        pred = json.loads((out / "H4" / "prediction.json").read_text())
+                        excerpt, summary = _failure_excerpt(log_path, pred)
+                    if summary:
+                        stage_entry["error_summary"] = summary
+                    _print_failure("track_h", stage, status, result.returncode, log_path, excerpt)
+                receipt["stages"][stage] = stage_entry
             if args.ncu:
                 from ncu_step import run as run_ncu
 
@@ -201,12 +243,14 @@ def run(args, stages, plan, assets):
                     receipt["optional_H5"] = {"status": run_ncu(Path(args.qwen_model), out / "H5", env)}
                 except Exception:
                     receipt["optional_H5"] = {"status": "FAILED", "traceback": traceback.format_exc()}
+                    print(receipt["optional_H5"]["traceback"], file=sys.stderr, flush=True)
         terminal = {stage["status"] for stage in receipt["stages"].values()}
         receipt["status"] = "PASS" if terminal == {"PASS"} and all(
             stage["exit_code"] == 0 for stage in receipt["stages"].values()
         ) else "PARTIAL"
     except Exception:
         receipt["traceback"] = traceback.format_exc()
+        print(receipt["traceback"], file=sys.stderr, flush=True)
     receipt.update(finished_utc=now(), wall_seconds=perf_counter() - start)
     write(out / "report.json", receipt)
     archive, checksum = seal_result(out, receipt)
@@ -220,6 +264,7 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
     from hopper_io import seal_result, sha, write
 
     out = _prepare_output(args.output)
+    print(f"[pool] Output directory: {out}", flush=True)
     receipt = {
         "kind": "sparseedit-track-h-gpu-pool-v5",
         "status": "FAILED",
@@ -332,6 +377,12 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
                 f"[pool] DONE  {job['name']} on GPU {job['physical_gpu_index']} -> {status} ({wall_seconds:.1f}s)",
                 flush=True,
             )
+            if status not in ("PASS", "SKIPPED") or returncode != 0:
+                log_path = out / job["log"]
+                excerpt, summary = _failure_excerpt(log_path, data)
+                if summary:
+                    job["error_summary"] = summary
+                _print_failure("pool", job["name"], status, returncode, log_path, excerpt)
 
         progress()
         run_pool(jobs, devices, lease_gpu, start, complete, progress, args.gpu_wait_seconds)
@@ -352,7 +403,8 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
 
         if "H4" in stages:
             begin = perf_counter()
-            with (out / "H4.log").open("x") as log:
+            h4_log = out / "H4.log"
+            with h4_log.open("x") as log:
                 cmd = [
                     sys.executable, "-u", str(HERE / "run_stage.py"), "H4",
                     "--output", str(out), "--mode", args.run_mode,
@@ -362,12 +414,22 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
                 )
             path = out / "H4" / "completion.json"
             data = json.loads(path.read_text()) if path.is_file() else {}
-            receipt["stages"]["H4"] = {
-                "status": data.get("status", "FAILED"),
+            h4_status = data.get("status", "FAILED")
+            h4_entry = {
+                "status": h4_status,
                 "exit_code": result.returncode,
                 "wall_seconds": perf_counter() - begin,
                 "completion_sha256": sha(path) if data else None,
             }
+            if h4_status != "PASS" or result.returncode != 0:
+                excerpt, summary = _failure_excerpt(h4_log, data)
+                if not excerpt and (out / "H4" / "prediction.json").is_file():
+                    pred = json.loads((out / "H4" / "prediction.json").read_text())
+                    excerpt, summary = _failure_excerpt(h4_log, pred)
+                if summary:
+                    h4_entry["error_summary"] = summary
+                _print_failure("pool", "H4", h4_status, result.returncode, h4_log, excerpt)
+            receipt["stages"]["H4"] = h4_entry
 
         receipt["workloads"] = {job["name"]: clean_job(job) for job in jobs}
         terminal = {stage["status"] for stage in receipt["stages"].values()}
@@ -376,6 +438,22 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
         ) else "PARTIAL"
     except Exception:
         receipt["traceback"] = traceback.format_exc()
+        print(receipt["traceback"], file=sys.stderr, flush=True)
+    if receipt["status"] != "PASS":
+        failed = [
+            job for job in receipt["workloads"].values()
+            if job.get("status") not in ("PASS", "SKIPPED")
+        ]
+        if failed:
+            print("[pool] Failure summary:", file=sys.stderr, flush=True)
+            for job in failed:
+                detail = job.get("error_summary") or job.get("error") or "see log"
+                log_ref = out / job["log"] if "log" in job else out
+                print(
+                    f"  - {job['name']} ({job.get('status')}): {detail} [{log_ref}]",
+                    file=sys.stderr,
+                    flush=True,
+                )
     receipt.update(finished_utc=now(), wall_seconds=perf_counter() - session_start)
     write(out / "report.json", receipt)
     archive, checksum = seal_result(out, receipt)
