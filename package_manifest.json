@@ -1,7 +1,7 @@
 {
   "files": {
     "LICENSES/vllm-omni-Apache-2.0.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
-    "README.md": "7a5e2e9de39638374e3d01989b2e28bc8807b6d66b4c7269e742dd9425d16bc9",
+    "README.md": "db4a4b55e6ef0a689c931e337f5b7421495e6c853e1dff7df9a57550588c5ca5",
     "THIRD_PARTY_NOTICES.md": "8de6298ec6bff1fa6e5ceb99f055d0caef712cdbbf31b13519cede66017388d3",
     "assets/flux/bundle.json": "e559de093f959c3985faf4ed911d49efb4d10b89da5a4bcf53f1a3fd4563776d",
     "assets/flux/inputs/0286b25427eed9c5f39814d57f2cb9090ba8eb97ccabd2070e3fe552fcd089ee.png": "da00cf103baffcce6ec58e082261364b11d8df30e515877ff6088ad80d92054e",
@@ -236,6 +236,7 @@
     "scripts/roofline_accounting.py": "27540f4b2b27cba9328e277a2459c5fd718b2c552b008b312bccab068c798329",
     "scripts/roofline_calibration.py": "17006746f26b464cbcfd7c916830c2212c23d8ebb6c12bf27167d7349dc15391",
     "scripts/score_h20_v5.py": "3fc0171a727afed578dd2777dd67c13f9b63c283a8fb747ad1655a6133b610d3",
+    "scripts/summarize_h20_run.py": "64e05938a6707047735a4552581dd9529b25983b8dac347ec854d686f17c8203",
     "source/runtime/reuse_stage.py": "31f03f2a5b4603d0844e74cc347065f0a2d3fdb8d302c7e024b3a796a5b365ab",
     "source/sparseedit_qwen_online_serial.py": "d248f466523038c188a03c98508411b35216c9afc93c3c157d6e83d4826669d2",
     "source/track_h_qwen/frozen/flux/konly_routing.py": "b493ad29fbb32c79e08f65b469f46b96056eda65769286c0842d5f45f2fd8624",
@@ -1534,7 +1535,7 @@
     "track_h/run_h20.sh": "20752742a67ffe9d393a1739403edb6d6eda1bbc61a7227e60512e4e3f862282",
     "track_h/run_stage.py": "c58cd93de09fc4678bf8acdf1f151866cc282e16129b5e4eb157718a8f8fa9fc",
     "track_h/run_track_h.py": "0440a6a6156a6c3ba1ea90a596e936d4fd507c990f7c98218606fe87980aedfb",
-    "track_h/tests/test_github_delivery.py": "6f994b9de45ec2424e43355c3803244aa62e2750bfe51371bf96aa5689ac681e",
+    "track_h/tests/test_github_delivery.py": "6758c7cdac4200a5ed0fbc97be86925e3c561d5cee6ea04c6eb603cfc2e971ca",
     "track_h/tests/test_gpu_pool.py": "698cb9f620bb2d4cb12ab99e889d7649ed12272a3197d059db94b6d0126d60f2",
     "track_h/tests/test_h20_delivery_v5.py": "fdee0a0c8c2c0d98b59bafaf8ac0ac56b99dcea52f004631a93a2924d6247487",
     "track_h/tests/test_qwen_varlen_joint_cfg.py": "b1a0fd9f115e8a38bddcf3c8772f0179c127bf20e55961c247cc2bb29ba8146e"

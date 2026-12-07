@@ -912,3 +912,165 @@ def test_slimmed_option1_schedule_and_h4_single_rep_compatibility():
     result = score_h20_v5.predict_group(cal_rows, holdout_1rep)
     assert result["status"] == "PASS"
     assert result["validation"]["mape_pct"] == pytest.approx(0)
+
+
+def test_summarize_h20_run_covers_all_stages_and_psnr(tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import summarize_h20_run as summ
+
+    run_dir = tmp_path / "full_run"
+    (run_dir / "H1").mkdir(parents=True)
+    (run_dir / "H2" / "shards" / "768" / "idle_prewarm" / "768").mkdir(parents=True)
+    (run_dir / "H3").mkdir(parents=True)
+    (run_dir / "H4").mkdir(parents=True)
+    (run_dir / "H5" / "direct").mkdir(parents=True)
+    (run_dir / "H6" / "shards" / "qwen-768").mkdir(parents=True)
+    (run_dir / "H6" / "shards" / "flux-768").mkdir(parents=True)
+    (run_dir / "H7" / "shards" / "routing-768").mkdir(parents=True)
+    (run_dir / "H7" / "shards" / "teacache-toca-768").mkdir(parents=True)
+
+    base = np.full((16, 16, 3), 120, dtype=np.uint8)
+    diff1 = base.copy()
+    diff1[0, 0, 0] = 121
+
+    def save_png(rel_root: Path, rel: str, arr: np.ndarray) -> tuple[str, str]:
+        target = rel_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr, mode="RGB").save(target)
+        return rel, hashlib.sha256(target.read_bytes()).hexdigest()
+
+    (run_dir / "report.json").write_text(json.dumps({
+        "kind": "sparseedit-track-h-gpu-pool-v5",
+        "status": "PASS",
+        "started_utc": "2026-12-07T00:00:00+00:00",
+        "finished_utc": "2026-12-07T00:10:00+00:00",
+        "wall_seconds": 600.0,
+        "plan": {"run_mode": "formal", "package_manifest_sha256": "abc123"},
+        "devices": {"0": {"index": 0, "name": "NVIDIA H20", "total_mib": 97871, "driver": "550.0", "uuid": "GPU-0"}},
+        "workloads": {"H1-768": {"status": "PASS", "physical_gpu_index": 0, "wall_seconds": 50.0}},
+    }))
+
+    p1d, h1d = save_png(run_dir / "H1", "768/dense.png", base)
+    p1s, h1s = save_png(run_dir / "H1", "768/varlen.png", diff1)
+    (run_dir / "H1" / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="cal3", ratio=0.2, repetition=0, source_id="s0", case_tag="c0",
+             arm="dense", request_wall_ms=1000.0, full_steps=28, sparse_steps=0, reuse_steps=0,
+             dense_step_ms=30.0, peak_allocated_bytes=10 * (1024**3), peak_reserved_bytes=12 * (1024**3),
+             png=p1d, png_sha256=h1d),
+        dict(resolution=768, split="cal3", ratio=0.2, repetition=0, source_id="s0", case_tag="c0",
+             arm="varlen_joint_cfg_b2", request_wall_ms=500.0, full_steps=9, sparse_steps=19, reuse_steps=0,
+             dense_step_ms=30.0, sparse_step_ms=10.0, capture_wall_ms=20.0,
+             peak_allocated_bytes=5 * (1024**3), peak_reserved_bytes=6 * (1024**3),
+             png=p1s, png_sha256=h1s),
+    ]))
+    (run_dir / "H1" / "sessions.json").write_text(json.dumps([
+        dict(resolution=768, case_tag="c0", cold_request_wall_ms=700.0, steady_request_wall_ms=480.0,
+             capture_ms=120.0, r_star=3, measured_r_star=3,
+             requests={"forced_eager": {"request_wall_ms": 600.0}},
+             correctness={"hot_bit_exact": True, "cold_hot_max_abs_diff": 0})
+    ]))
+
+    p2d, h2d = save_png(run_dir / "H2", "768/dense.png", base)
+    (run_dir / "H2" / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="fixed_indep6", ratio=0.2, repetition=0, source_id="s1", case_tag="c1",
+             arm="dense", request_wall_ms=800.0, full_steps=28, sparse_steps=0, reuse_steps=0,
+             png=p2d, png_sha256=h2d),
+    ]))
+    (run_dir / "H2" / "sessions.json").write_text(json.dumps([
+        dict(resolution=768, arm="online_pack", case_tag="c0", cold_request_wall_ms=500.0,
+             steady_request_wall_ms=400.0, capture_ms=90.0,
+             requests=[{"png_sha256": "aaa"}, {"png_sha256": "aaa"}])
+    ]))
+    (run_dir / "H2" / "shards" / "768" / "idle_prewarm" / "768" / "summary.json").write_text(json.dumps({
+        "status": "PASS", "resolution": 768, "idle_window_s": 2,
+        "rows": [{"request_wall_ms": 400.0, "next_prewarm_block_s": 0.0,
+                  "prewarm": {"host_seconds": 0.5, "device_seconds": 0.4, "prepared_counts": [460]}}],
+    }))
+
+    (run_dir / "H3" / "requests.json").write_text(json.dumps([
+        dict(resolution=1024, split="cal3", ratio=0.2, repetition=0, source_id="s2", case_tag="c2",
+             arm="dense", request_wall_ms=900.0, full_steps=28, sparse_steps=0, reuse_steps=0, png_sha256="x")
+    ]))
+    (run_dir / "H4" / "prediction.json").write_text(json.dumps({
+        "status": "PASS", "threshold_mape_pct": 5, "gpu_uuids": ["GPU-0"],
+        "groups": {
+            "flux_768:online_pack": {
+                "status": "PASS",
+                "calibration": {"alpha_ms": 5.0, "beta_ms": 12.0, "r_squared": 0.99,
+                                "constants": {"dense_ms": 20.0, "outside_ms": 80.0, "reuse_ms": 1.0}},
+                "validation": {"source_count": 48, "mape_pct": 1.8, "mape_ci95_pct": [1.5, 2.1],
+                               "rmse_ms": 45.0, "rmse_ci95_ms": [35.0, 55.0]},
+                "regimes": [{"budget_pct": 20, "h20_sparse_step_ms": 7.4,
+                             "A40": {"arithmetic_intensity_flops_per_byte": 195.0, "regime": "bandwidth-coupled"},
+                             "H20": {"arithmetic_intensity_flops_per_byte": 195.0, "regime": "compute-dominant"},
+                             "crosses_ridge": True}],
+            }
+        },
+    }))
+    (run_dir / "H5" / "completion.json").write_text(json.dumps({"status": "PASS", "arms": {"direct": "PASS"}}))
+    (run_dir / "H5" / "direct" / "metrics.csv").write_text(
+        '"ID","Metric Name","Metric Unit","Metric Value"\n'
+        '"0","dram__bytes_read.sum","byte","1,024"\n'
+    )
+
+    # Sharded H6 (fallback without top-level H6/requests.json)
+    (run_dir / "H6" / "shards" / "qwen-768" / "trajectory_summary.json").write_text(json.dumps({
+        "resolution": 768,
+        "cases": [{"case_tag": "c0", "comparisons": {
+            "varlen_graph": {"trace_equal": True, "first_divergence_step": None, "exact_png_sha": True, "request_wall_ms": 450.0}
+        }}],
+    }))
+    (run_dir / "H6" / "shards" / "flux-768" / "multi_budget_12req.json").write_text(json.dumps({
+        "resolution": 768,
+        "policies": {"eager_prewarm": {"total_wall_ms": 3000.0, "total_captures": 3,
+                                       "final_pool": {"hits": 9, "misses": 3, "evictions": 0, "unique_kv_bytes": 2 * (1024**3)}}},
+    }))
+    (run_dir / "H6" / "shards" / "flux-768" / "selector_microbench.json").write_text(json.dumps({
+        "resolution": 768,
+        "records": [{"resolution": 768, "budget_pct": 20, "endpoint": "full", "stage_backend": "triton",
+                     "median_host_ms": 0.25, "median_stream_ms": 0.12, "incremental_peak_allocated_bytes": 1024**2}],
+    }))
+
+    # Sharded H7 TeaCache paired against H2 dense on (independent -> fixed_indep6, source_id="s1")
+    p7t, h7t = save_png(run_dir / "H7" / "shards" / "teacache-toca-768", "768/tea.png", base)
+    (run_dir / "H7" / "shards" / "teacache-toca-768" / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="independent", ratio=0.2, repetition=0, source_id="s1", case_tag="c1",
+             arm="tea_020", request_wall_ms=400.0, full_steps=18, sparse_steps=0, reuse_steps=10,
+             png=p7t, png_sha256=h7t)
+    ]))
+    (run_dir / "H7" / "shards" / "routing-768" / "routing_summary.json").write_text(json.dumps({
+        "k_mid": 690, "cal_aggressive_fraction": 0.333, "cal3_routed_ks": {"c0": 460},
+    }))
+
+    json_out = tmp_path / "summary.json"
+    assert summ.main([str(run_dir), "--json-out", str(json_out), "--quiet"]) == 0
+    md_text = (run_dir / "paper_summary.md").read_text(encoding="utf-8")
+    for heading in (
+        "## 1. Run Overview",
+        "## 2. Main Speed, Memory & Paired Dense Quality",
+        "## 3. Sessions & Idle Prewarm",
+        "## 4. H4 Transfer & Roofline",
+        "## 5. H6 Systems & Mechanism Ablations",
+        "## 6. H7 External Baselines & Routing",
+        "## 7. H5 Nsight Compute",
+    ):
+        assert heading in md_text
+    assert "dram__bytes_read.sum" in md_text
+    assert "1,024" not in md_text  # formatted numerically as 1024.00
+    assert "varlen_joint_cfg_b2" in md_text
+    assert "d<=1" in md_text  # H1 1-LSB PSNR reported
+    assert "tea_020" in md_text and "1/1 exact" in md_text  # H7 paired with H2 dense
+
+    # Partial run directory with only H1 shard succeeds cleanly
+    partial = tmp_path / "partial_run"
+    (partial / "H1" / "shards" / "768").mkdir(parents=True)
+    (partial / "H1" / "shards" / "768" / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="cal3", ratio=0.2, repetition=0, source_id="s0", case_tag="c0",
+             arm="direct", request_wall_ms=750.0, full_steps=9, sparse_steps=19, reuse_steps=0)
+    ]))
+    assert summ.main([str(partial), "--no-write", "--quiet"]) == 0

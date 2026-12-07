@@ -89,6 +89,19 @@ this delivery tree.
 python3 scripts/score_h20_v5.py /path/to/extracted-run --output /path/to/scores.json
 ```
 
+### Compact Intranet Summary (`summarize_h20_run.py`)
+
+When running on an air-gapped server where files cannot be exported directly, run:
+
+```bash
+python3 scripts/summarize_h20_run.py /path/to/run_dir
+```
+
+It prints one compact Markdown report covering all completed/partial stages
+(`H1`–`H7`, sessions, `idle_prewarm`, `H4` transfer + roofline, optional `H5`
+NCU metrics, and paired Dense pixel/PSNR differences) and writes
+`<run_dir>/paper_summary.md` for easy terminal copy-paste.
+
 The scorer reports synchronized request timing, paired output digests, H4 MAPE
 and RMSE with source-clustered confidence intervals, and A40/H20 arithmetic
 intensity regimes. To evaluate paired online quality in the frozen metric

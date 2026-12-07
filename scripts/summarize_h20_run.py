@@ -1,0 +1,769 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Summarize a Track H v5 H20 run directory into one compact copy-pasteable report."""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import csv
+import json
+import math
+from pathlib import Path
+from statistics import mean, median
+import sys
+from typing import Any
+
+
+GIB = 1024.0 ** 3
+MIB = 1024.0 ** 2
+
+
+def _read_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(math.floor(idx))
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = idx - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
+
+
+def _fmt_num(val: float | int | None, digits: int = 1, default: str = "-") -> str:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return "Y" if val else "N"
+    fval = float(val)
+    if not math.isfinite(fval):
+        return "inf" if fval > 0 else default
+    return f"{fval:.{digits}f}"
+
+
+def _fmt_gib(num_bytes: float | int | None) -> str:
+    if num_bytes is None:
+        return "-"
+    return f"{float(num_bytes) / GIB:.2f}"
+
+
+def _fmt_ci(bounds: list[float] | None, digits: int = 2) -> str:
+    if not bounds or len(bounds) != 2:
+        return "-"
+    return f"[{bounds[0]:.{digits}f}, {bounds[1]:.{digits}f}]"
+
+
+def _md_table(headers: list[str], rows: list[list[str]]) -> str:
+    if not rows:
+        return "_(no data)_\n"
+    widths = [max(len(h), *(len(str(r[i])) for r in rows)) for i, h in enumerate(headers)]
+    sep = "| " + " | ".join("-" * w for w in widths) + " |"
+    fmt = lambda cells: "| " + " | ".join(str(c).ljust(widths[i]) for i, c in enumerate(cells)) + " |"
+    return "\n".join([fmt(headers), sep, *(fmt(r) for r in rows)]) + "\n"
+
+
+def _load_stage_rows(run_dir: Path, stage: str) -> list[dict]:
+    """Load requests.json for a stage, falling back to shard manifests for partial runs."""
+    stage_dir = run_dir / stage
+    if not stage_dir.is_dir():
+        return []
+    combined = stage_dir / "requests.json"
+    if combined.is_file():
+        rows = _read_json(combined)
+        for row in rows:
+            png_rel = row.get("png")
+            row["_png_abs"] = str((stage_dir / png_rel).resolve()) if png_rel else None
+        return rows
+
+    rows = []
+    for req_path in sorted(stage_dir.glob("shards/*/requests.json")):
+        shard_dir = req_path.parent
+        rel_prefix = shard_dir.relative_to(stage_dir)
+        for row in _read_json(req_path):
+            png_rel = row.get("png")
+            copied = dict(row)
+            if png_rel:
+                copied["png"] = (rel_prefix / png_rel).as_posix()
+                copied["_png_abs"] = str((shard_dir / png_rel).resolve())
+            else:
+                copied["_png_abs"] = None
+            rows.append(copied)
+    return rows
+
+
+def _load_stage_sessions(run_dir: Path, stage: str) -> list[dict]:
+    stage_dir = run_dir / stage
+    if not stage_dir.is_dir():
+        return []
+    combined = stage_dir / "sessions.json"
+    if combined.is_file():
+        return _read_json(combined)
+    sessions = []
+    for path in sorted(stage_dir.glob("shards/*/sessions.json")):
+        sessions.extend(_read_json(path))
+    return sessions
+
+
+def _find_json_files(run_dir: Path, stage: str, filename: str) -> list[tuple[str, dict]]:
+    stage_dir = run_dir / stage
+    if not stage_dir.is_dir():
+        return []
+    found: list[tuple[str, dict]] = []
+    for shard_file in sorted(stage_dir.glob(f"shards/*/{filename}")):
+        found.append((shard_file.parent.name, _read_json(shard_file)))
+    top = stage_dir / filename
+    if top.is_file() and not found:
+        found.append((stage, _read_json(top)))
+    return found
+
+
+def _image_pair_metrics(pairs: list[tuple[dict, dict]], *, enable_psnr: bool) -> dict:
+    """Compute SHA equality and optional PIL+numpy pixel/PSNR metrics for paired (ref, cand) rows."""
+    exact_sha = sum(
+        1 for ref, row in pairs if ref.get("png_sha256") and ref.get("png_sha256") == row.get("png_sha256")
+    )
+    info: dict[str, Any] = {
+        "paired": len(pairs),
+        "exact_sha": exact_sha,
+        "checked_images": 0,
+        "max_abs_diff": None,
+        "mean_abs_diff": None,
+        "median_psnr_db": None,
+        "min_psnr_db": None,
+    }
+    if not enable_psnr or not pairs:
+        return info
+
+    existing = [
+        (Path(ref["_png_abs"]), Path(row["_png_abs"]))
+        for ref, row in pairs
+        if ref.get("_png_abs") and row.get("_png_abs")
+        and Path(ref["_png_abs"]).is_file() and Path(row["_png_abs"]).is_file()
+    ]
+    if not existing:
+        return info
+
+    import numpy as np
+    from PIL import Image
+
+    max_diffs: list[int] = []
+    mean_diffs: list[float] = []
+    psnrs: list[float] = []
+    for ref_path, cand_path in existing:
+        if ref_path.read_bytes() == cand_path.read_bytes():
+            max_diffs.append(0)
+            mean_diffs.append(0.0)
+            psnrs.append(float("inf"))
+            continue
+        with Image.open(ref_path) as ref_img, Image.open(cand_path) as cand_img:
+            a = np.asarray(ref_img.convert("RGB"), dtype=np.float64)
+            b = np.asarray(cand_img.convert("RGB"), dtype=np.float64)
+        diff = np.abs(a - b)
+        max_diffs.append(int(diff.max()))
+        mean_diffs.append(float(diff.mean()))
+        mse = float(np.mean((a - b) ** 2))
+        psnrs.append(float("inf") if mse == 0.0 else 10.0 * math.log10((255.0 ** 2) / mse))
+
+    finite_psnrs = [p for p in psnrs if math.isfinite(p)]
+    info.update(
+        checked_images=len(existing),
+        max_abs_diff=max(max_diffs),
+        mean_abs_diff=mean(mean_diffs),
+        median_psnr_db=median(finite_psnrs) if finite_psnrs else float("inf"),
+        min_psnr_db=min(finite_psnrs) if finite_psnrs else float("inf"),
+    )
+    return info
+
+
+def _format_quality_cell(q: dict) -> str:
+    if not q["paired"]:
+        return "-"
+    if q["exact_sha"] == q["paired"] and (q["max_abs_diff"] in (None, 0)):
+        return f"{q['exact_sha']}/{q['paired']} exact"
+    parts = [f"{q['exact_sha']}/{q['paired']}"]
+    if q["max_abs_diff"] is not None:
+        parts.append(f"d<={q['max_abs_diff']}")
+    if q["median_psnr_db"] is not None:
+        psnr_str = "inf" if not math.isfinite(q["median_psnr_db"]) else f"{q['median_psnr_db']:.1f}dB"
+        parts.append(psnr_str)
+    return " ".join(parts)
+
+
+def _summarize_request_groups(
+    rows: list[dict],
+    *,
+    ref_lookup_exact: dict[tuple, dict],
+    ref_lookup_fallback: dict[tuple, dict] | None = None,
+    enable_psnr: bool = True,
+) -> list[dict]:
+    grouped: dict[tuple[int, str, int, str], list[dict]] = defaultdict(list)
+    for row in rows:
+        k_pct = round(100 * float(row["ratio"]))
+        grouped[(int(row["resolution"]), str(row["split"]), k_pct, str(row["arm"]))].append(row)
+
+    summary = []
+    for (side, split, k_pct, arm), grp in sorted(grouped.items()):
+        walls = [float(r["request_wall_ms"]) for r in grp if r.get("request_wall_ms") is not None]
+        dense_steps_ms = [float(r["dense_step_ms"]) for r in grp if r.get("dense_step_ms") is not None]
+        sparse_steps_ms = [float(r["sparse_step_ms"]) for r in grp if r.get("sparse_step_ms") is not None]
+        reuse_steps_ms = [float(r["reuse_step_ms"]) for r in grp if r.get("reuse_step_ms") is not None and r.get("reuse_steps")]
+        cap_ms = [float(r["capture_wall_ms"]) for r in grp if r.get("capture_wall_ms") is not None]
+        alloc_b = [int(r["peak_allocated_bytes"]) for r in grp if r.get("peak_allocated_bytes") is not None]
+        resv_b = [int(r["peak_reserved_bytes"]) for r in grp if r.get("peak_reserved_bytes") is not None]
+
+        pairs: list[tuple[dict, dict]] = []
+        used_fallback = False
+        for r in grp:
+            key = (int(r["resolution"]), str(r["split"]), round(float(r["ratio"]), 6), str(r["source_id"]), int(r.get("repetition", 0)))
+            ref = ref_lookup_exact.get(key)
+            if ref is None and ref_lookup_fallback is not None:
+                fb_key = (int(r["resolution"]), str(r["split"]), str(r["source_id"]), int(r.get("repetition", 0)))
+                ref = ref_lookup_fallback.get(fb_key)
+                if ref is None:
+                    # Also allow matching by (res, source_id) when split names differ (e.g. cal3/fixed_indep6 vs H7 independent).
+                    fb_split = "fixed_indep6" if r.get("split") == "independent" else r.get("split")
+                    ref = ref_lookup_fallback.get((int(r["resolution"]), str(fb_split), str(r["source_id"]), 0))
+                if ref is not None:
+                    used_fallback = True
+            if ref is not None and ref is not r:
+                pairs.append((ref, r))
+
+        speedups = [
+            float(ref["request_wall_ms"]) / float(r["request_wall_ms"])
+            for ref, r in pairs
+            if ref.get("request_wall_ms") and r.get("request_wall_ms")
+        ]
+        qual = _image_pair_metrics(pairs, enable_psnr=enable_psnr)
+        f_cnt = [r.get("full_steps") for r in grp if r.get("full_steps") is not None]
+        s_cnt = [r.get("sparse_steps") for r in grp if r.get("sparse_steps") is not None]
+        r_cnt = [r.get("reuse_steps") for r in grp if r.get("reuse_steps") is not None]
+
+        summary.append(
+            {
+                "resolution": side,
+                "split": split,
+                "budget_pct": k_pct,
+                "arm": arm,
+                "n": len(grp),
+                "mean_ms": mean(walls) if walls else None,
+                "median_ms": median(walls) if walls else None,
+                "p95_ms": _percentile(walls, 95.0),
+                "dense_step_ms": median(dense_steps_ms) if dense_steps_ms else None,
+                "sparse_step_ms": median(sparse_steps_ms) if sparse_steps_ms else None,
+                "reuse_step_ms": median(reuse_steps_ms) if reuse_steps_ms else None,
+                "full_steps_med": median(f_cnt) if f_cnt else None,
+                "sparse_steps_med": median(s_cnt) if s_cnt else None,
+                "reuse_steps_med": median(r_cnt) if r_cnt else None,
+                "speedup_median": median(speedups) if speedups else None,
+                "speedup_fallback": used_fallback,
+                "peak_allocated_bytes": max(alloc_b) if alloc_b else None,
+                "peak_reserved_bytes": max(resv_b) if resv_b else None,
+                "capture_ms_max": max(cap_ms) if cap_ms else None,
+                "quality": qual,
+            }
+        )
+    return summary
+
+
+def _build_dense_lookups(rows: list[dict], *, ref_arms: tuple[str, ...] = ("dense",)) -> tuple[dict, dict]:
+    exact: dict[tuple, dict] = {}
+    fallback: dict[tuple, dict] = {}
+    for arm in ref_arms:
+        for r in rows:
+            if r.get("arm") != arm:
+                continue
+            k_ex = (int(r["resolution"]), str(r["split"]), round(float(r["ratio"]), 6), str(r["source_id"]), int(r.get("repetition", 0)))
+            k_fb = (int(r["resolution"]), str(r["split"]), str(r["source_id"]), int(r.get("repetition", 0)))
+            exact.setdefault(k_ex, r)
+            fallback.setdefault(k_fb, r)
+    return exact, fallback
+
+
+def _render_request_table(rows: list[dict], summary_rows: list[dict], ref_label: str = "dense") -> str:
+    del rows
+    headers = [
+        "res", "split", "k%", "arm", "n", "mean_ms", "med_ms", "p95_ms",
+        "dense_s", "sparse_s", "reuse_s", "F/S/R", f"spd/{ref_label}",
+        "allocG", "resvG", "cap_ms", "quality_vs_ref",
+    ]
+    table_rows = []
+    for r in summary_rows:
+        f_str = _fmt_num(r["full_steps_med"], 0, "-")
+        s_str = _fmt_num(r["sparse_steps_med"], 0, "-")
+        u_str = _fmt_num(r["reuse_steps_med"], 0, "-")
+        spd = _fmt_num(r["speedup_median"], 2)
+        if spd != "-" and r["speedup_fallback"]:
+            spd = f"{spd}*"
+        table_rows.append([
+            str(r["resolution"]),
+            r["split"],
+            str(r["budget_pct"]),
+            r["arm"],
+            str(r["n"]),
+            _fmt_num(r["mean_ms"], 1),
+            _fmt_num(r["median_ms"], 1),
+            _fmt_num(r["p95_ms"], 1),
+            _fmt_num(r["dense_step_ms"], 2),
+            _fmt_num(r["sparse_step_ms"], 2),
+            _fmt_num(r["reuse_step_ms"], 2),
+            f"{f_str}/{s_str}/{u_str}",
+            spd,
+            _fmt_gib(r["peak_allocated_bytes"]),
+            _fmt_gib(r["peak_reserved_bytes"]),
+            _fmt_num(r["capture_ms_max"], 1),
+            _format_quality_cell(r["quality"]),
+        ])
+    return _md_table(headers, table_rows)
+
+
+def _summarize_overview(run_dir: Path) -> tuple[dict, str]:
+    report_path = run_dir / "report.json"
+    comp_path = run_dir / "completion.json"
+    data = _read_json(report_path) if report_path.is_file() else (_read_json(comp_path) if comp_path.is_file() else {})
+    lines = ["## 1. Run Overview", ""]
+    plan = data.get("plan", {})
+    meta_rows = [
+        ["run_dir", str(run_dir)],
+        ["kind", str(data.get("kind", "unknown"))],
+        ["status", str(data.get("status", "UNKNOWN"))],
+        ["run_mode", str(plan.get("run_mode", "unknown"))],
+        ["started_utc", str(data.get("started_utc", "-"))],
+        ["finished_utc", str(data.get("finished_utc", "-"))],
+        ["wall_seconds", _fmt_num(data.get("wall_seconds"), 1)],
+        ["manifest_sha256", str(plan.get("package_manifest_sha256", "-"))[:16]],
+    ]
+    lines.append(_md_table(["field", "value"], meta_rows))
+
+    devices = data.get("devices") or {}
+    if devices:
+        dev_rows = [
+            [
+                str(d.get("index", idx)),
+                str(d.get("name", "-")),
+                str(d.get("total_mib", "-")),
+                str(d.get("driver", "-")),
+                str(d.get("uuid", "-")),
+            ]
+            for idx, d in sorted(devices.items(), key=lambda kv: int(kv[0]))
+        ]
+        lines.append("### GPUs\n" + _md_table(["idx", "name", "total_MiB", "driver", "uuid"], dev_rows))
+
+    workloads = data.get("workloads") or {}
+    if workloads:
+        wl_rows = [
+            [
+                name,
+                str(info.get("status", "-")),
+                str(info.get("physical_gpu_index", "-")),
+                _fmt_num(info.get("wall_seconds"), 1),
+                str(info.get("error_summary", "") or "-")[:60],
+            ]
+            for name, info in workloads.items()
+        ]
+        lines.append("### Workloads\n" + _md_table(["workload", "status", "gpu", "wall_s", "error_summary"], wl_rows))
+    else:
+        completions = sorted(run_dir.glob("H*/completion.json")) + sorted(run_dir.glob("H*/shards/*/completion.json"))
+        if completions:
+            wl_rows = []
+            for p in completions:
+                c = _read_json(p)
+                wl_rows.append([
+                    str(p.relative_to(run_dir).parent),
+                    str(c.get("status", "-")),
+                    str(c.get("gpu_uuid", "-"))[:18],
+                    _fmt_num(c.get("synchronized_wall_seconds"), 1),
+                    "-",
+                ])
+            lines.append("### Observed Completions\n" + _md_table(["path", "status", "gpu_uuid", "wall_s", "error"], wl_rows))
+    return data, "\n".join(lines) + "\n"
+
+
+def _summarize_sessions_and_prewarm(run_dir: Path) -> tuple[dict, str]:
+    h1_sess = _load_stage_sessions(run_dir, "H1")
+    h2_sess = _load_stage_sessions(run_dir, "H2")
+    idle_files: list[Path] = sorted(
+        list((run_dir / "H2").glob("shards/*/idle_prewarm/*/summary.json"))
+        + list((run_dir / "H2").glob("idle_prewarm/*/summary.json"))
+    )
+    idle_summaries = [_read_json(p) for p in idle_files]
+    out_data = {"H1": h1_sess, "H2": h2_sess, "idle_prewarm": idle_summaries}
+    lines = ["## 3. Sessions & Idle Prewarm (H1, H2)", ""]
+    if h1_sess:
+        h1_rows = []
+        for s in h1_sess:
+            reqs = s.get("requests") or {}
+            eager = (reqs.get("forced_eager") or {}).get("request_wall_ms")
+            corr = s.get("correctness") or {}
+            h1_rows.append([
+                str(s.get("resolution", "-")),
+                str(s.get("case_tag", "-")),
+                _fmt_num(eager, 1),
+                _fmt_num(s.get("cold_request_wall_ms"), 1),
+                _fmt_num(s.get("steady_request_wall_ms"), 1),
+                _fmt_num(s.get("capture_ms"), 1),
+                _fmt_num(s.get("r_star"), 0),
+                _fmt_num(s.get("measured_r_star"), 0),
+                _fmt_num(corr.get("hot_bit_exact")),
+                _fmt_num(corr.get("cold_hot_max_abs_diff"), 0),
+            ])
+        lines.append("### H1 Qwen Sessions\n" + _md_table(
+            ["res", "case", "eager_ms", "cold_ms", "hot_ms", "cap_ms", "r*", "meas_r*", "hot_exact", "cold_max_d"],
+            h1_rows,
+        ))
+    if h2_sess:
+        h2_rows = []
+        for s in h2_sess:
+            shas = {r.get("png_sha256") for r in (s.get("requests") or []) if r.get("png_sha256")}
+            h2_rows.append([
+                str(s.get("resolution", "-")),
+                str(s.get("arm", "-")),
+                str(s.get("case_tag", "-")),
+                _fmt_num(s.get("cold_request_wall_ms"), 1),
+                _fmt_num(s.get("steady_request_wall_ms"), 1),
+                _fmt_num(s.get("capture_ms"), 1),
+                "Y" if len(shas) == 1 else "N",
+            ])
+        lines.append("### H2 FLUX Sessions\n" + _md_table(
+            ["res", "arm", "case", "cold_ms", "hot_ms", "cap_ms", "bit_exact"],
+            h2_rows,
+        ))
+    if idle_summaries:
+        id_rows = []
+        for item in idle_summaries:
+            rows = item.get("rows") or []
+            blocks = [float(r["next_prewarm_block_s"]) for r in rows if "next_prewarm_block_s" in r]
+            host_s = [float(r["prewarm"]["host_seconds"]) for r in rows if isinstance(r.get("prewarm"), dict) and "host_seconds" in r["prewarm"]]
+            dev_s = [float(r["prewarm"]["device_seconds"]) for r in rows if isinstance(r.get("prewarm"), dict) and "device_seconds" in r["prewarm"]]
+            walls = [float(r["request_wall_ms"]) for r in rows if "request_wall_ms" in r]
+            counts = sorted({c for r in rows if isinstance(r.get("prewarm"), dict) for c in (r["prewarm"].get("prepared_counts") or [])})
+            id_rows.append([
+                str(item.get("resolution", "-")),
+                str(item.get("status", "-")),
+                str(item.get("idle_window_s", "-")),
+                _fmt_num(max(blocks) if blocks else None, 4),
+                _fmt_num(mean(host_s) if host_s else None, 3),
+                _fmt_num(mean(dev_s) if dev_s else None, 3),
+                _fmt_num(mean(walls) if walls else None, 1),
+                ",".join(str(c) for c in counts) or "-",
+            ])
+        lines.append("### H2 Idle Prewarm\n" + _md_table(
+            ["res", "status", "idle_s", "max_block_s", "mean_host_s", "mean_dev_s", "mean_wall_ms", "prepared_k"],
+            id_rows,
+        ))
+    if not (h1_sess or h2_sess or idle_summaries):
+        lines.append("_(no session or idle prewarm artifacts found)_\n")
+    return out_data, "\n".join(lines) + "\n"
+
+
+def _summarize_h4(run_dir: Path) -> tuple[dict, str]:
+    pred_path = run_dir / "H4" / "prediction.json"
+    if not pred_path.is_file():
+        return {}, "## 4. H4 Transfer & Roofline\n\n_(H4/prediction.json not found)_\n"
+    pred = _read_json(pred_path)
+    lines = [
+        "## 4. H4 Transfer & Roofline",
+        "",
+        f"- status: `{pred.get('status')}` | threshold_mape_pct: `{pred.get('threshold_mape_pct', '-')}` | gpu_uuids: `{pred.get('gpu_uuids', [])}`",
+    ]
+    if pred.get("reason"):
+        lines.append(f"- reason: `{pred['reason']}`")
+
+    groups = pred.get("groups") or {}
+    if groups:
+        g_rows = []
+        r_rows = []
+        for gid, g in sorted(groups.items()):
+            cal = g.get("calibration") or {}
+            consts = cal.get("constants") or {}
+            val = g.get("validation") or {}
+            g_rows.append([
+                gid,
+                str(g.get("status", "-")),
+                _fmt_num(cal.get("alpha_ms"), 2),
+                _fmt_num(cal.get("beta_ms"), 2),
+                _fmt_num(cal.get("r_squared"), 4),
+                _fmt_num(consts.get("dense_ms"), 2),
+                _fmt_num(consts.get("outside_ms"), 1),
+                _fmt_num(consts.get("reuse_ms"), 2),
+                str(val.get("source_count", "-")),
+                _fmt_num(val.get("mape_pct"), 2),
+                _fmt_ci(val.get("mape_ci95_pct"), 2),
+                _fmt_num(val.get("rmse_ms"), 1),
+                _fmt_ci(val.get("rmse_ci95_ms"), 1),
+            ])
+            for reg in (g.get("regimes") or []):
+                a40 = reg.get("A40") or {}
+                h20 = reg.get("H20") or {}
+                r_rows.append([
+                    gid,
+                    str(reg.get("budget_pct", "-")),
+                    _fmt_num(reg.get("h20_sparse_step_ms"), 2),
+                    _fmt_num(a40.get("arithmetic_intensity_flops_per_byte"), 1),
+                    str(a40.get("regime", "-")),
+                    _fmt_num(h20.get("arithmetic_intensity_flops_per_byte"), 1),
+                    str(h20.get("regime", "-")),
+                    _fmt_num(reg.get("crosses_ridge")),
+                ])
+        lines.append("### H4 Transfer Accuracy\n" + _md_table(
+            ["group", "status", "alpha_ms", "beta_ms", "R2", "dense_ms", "outside_ms", "reuse_ms", "n_src", "MAPE%", "MAPE_95%CI", "RMSE_ms", "RMSE_95%CI"],
+            g_rows,
+        ))
+        lines.append("### H4 Roofline Regimes\n" + _md_table(
+            ["group", "k%", "h20_sparse_ms", "A40_AI", "A40_regime", "H20_AI", "H20_regime", "crosses"],
+            r_rows,
+        ))
+    return pred, "\n".join(lines) + "\n"
+
+
+def _summarize_h6(run_dir: Path, *, enable_psnr: bool) -> tuple[dict, str]:
+    rows = _load_stage_rows(run_dir, "H6")
+    traj = _find_json_files(run_dir, "H6", "trajectory_summary.json")
+    mb = _find_json_files(run_dir, "H6", "multi_budget_12req.json")
+    micro = _find_json_files(run_dir, "H6", "selector_microbench.json")
+    if not (rows or traj or mb or micro):
+        return {}, "## 5. H6 Systems & Mechanism Ablations\n\n_(no H6 data found)_\n"
+
+    lines = ["## 5. H6 Systems & Mechanism Ablations", ""]
+    exact_dense, fb_dense = _build_dense_lookups(rows, ref_arms=("dense",))
+    _, direct_ref = _build_dense_lookups(rows, ref_arms=("direct",))
+    _, raw_ref = _build_dense_lookups(rows, ref_arms=("raw_perlayer",))
+
+    by_split: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_split[str(r.get("split", "unknown"))].append(r)
+
+    split_summaries: dict[str, list[dict]] = {}
+    if "h6_trajectory" in by_split:
+        _, b1_ref = _build_dense_lookups(by_split["h6_trajectory"], ref_arms=("b1_eager",))
+        s = _summarize_request_groups(by_split["h6_trajectory"], ref_lookup_exact={}, ref_lookup_fallback=b1_ref, enable_psnr=enable_psnr)
+        split_summaries["h6_trajectory"] = s
+        lines.append("### H6 Qwen Trajectory Requests\n" + _render_request_table(by_split["h6_trajectory"], s, ref_label="b1_eager"))
+
+    if traj:
+        t_rows = []
+        for _, item in traj:
+            for case_entry in (item.get("cases") or []):
+                tag = case_entry.get("case_tag", "-")
+                for arm, info in (case_entry.get("comparisons") or {}).items():
+                    t_rows.append([
+                        str(tag),
+                        str(arm),
+                        _fmt_num(info.get("trace_equal")),
+                        str(info.get("first_divergence_step") if info.get("first_divergence_step") is not None else "-"),
+                        _fmt_num(info.get("exact_png_sha")),
+                        _fmt_num(info.get("request_wall_ms"), 1),
+                    ])
+        lines.append("### H6 Qwen Trajectory Divergence Summary\n" + _md_table(
+            ["case", "arm", "trace_eq", "first_div_step", "exact_sha", "wall_ms"],
+            t_rows,
+        ))
+
+    if "h6_cumulative" in by_split:
+        s = _summarize_request_groups(by_split["h6_cumulative"], ref_lookup_exact={}, ref_lookup_fallback=direct_ref, enable_psnr=enable_psnr)
+        split_summaries["h6_cumulative"] = s
+        lines.append("### H6 FLUX 7-Step Cumulative Breakdown\n" + _render_request_table(by_split["h6_cumulative"], s, ref_label="direct"))
+
+    if "h6_layout_2x2" in by_split:
+        s = _summarize_request_groups(by_split["h6_layout_2x2"], ref_lookup_exact={}, ref_lookup_fallback=raw_ref, enable_psnr=enable_psnr)
+        split_summaries["h6_layout_2x2"] = s
+        lines.append("### H6 FLUX Layout 2x2 (raw/ready x per-layer/shared)\n" + _render_request_table(by_split["h6_layout_2x2"], s, ref_label="raw"))
+
+    if "h6_role_refresh" in by_split:
+        s = _summarize_request_groups(by_split["h6_role_refresh"], ref_lookup_exact=exact_dense, ref_lookup_fallback=fb_dense, enable_psnr=enable_psnr)
+        split_summaries["h6_role_refresh"] = s
+        lines.append("### H6 FLUX Role Boundary & Refresh\n" + _render_request_table(by_split["h6_role_refresh"], s, ref_label="dense"))
+
+    if mb:
+        mb_rows = []
+        for shard_name, item in mb:
+            res = item.get("resolution", shard_name)
+            for pol, info in (item.get("policies") or {}).items():
+                pool = info.get("final_pool") or {}
+                mb_rows.append([
+                    str(res),
+                    str(pol),
+                    _fmt_num(info.get("total_wall_ms"), 1),
+                    str(info.get("total_captures", "-")),
+                    str(pool.get("hits", "-")),
+                    str(pool.get("misses", "-")),
+                    str(pool.get("evictions", "-")),
+                    _fmt_gib(pool.get("unique_kv_bytes")),
+                ])
+        lines.append("### H6 12-Request 3-Budget Session Policies\n" + _md_table(
+            ["res", "policy", "total_wall_ms", "captures", "hits", "misses", "evictions", "unique_kv_G"],
+            mb_rows,
+        ))
+
+    if micro:
+        m_rows = []
+        for shard_name, item in micro:
+            for rec in (item.get("records") or []):
+                m_rows.append([
+                    str(rec.get("resolution", shard_name)),
+                    str(rec.get("budget_pct", "-")),
+                    str(rec.get("endpoint", "-")),
+                    str(rec.get("stage_backend", "-")),
+                    _fmt_num(rec.get("median_host_ms"), 3),
+                    _fmt_num(rec.get("median_stream_ms"), 3),
+                    _fmt_num((rec.get("incremental_peak_allocated_bytes") or 0) / MIB, 2),
+                ])
+        lines.append("### H6 Isolated Selector + Plan Microbench\n" + _md_table(
+            ["res", "k%", "endpoint", "stage_backend", "med_host_ms", "med_stream_ms", "inc_alloc_MiB"],
+            m_rows,
+        ))
+
+    return {"splits": split_summaries, "trajectory": traj, "multi_budget": mb, "microbench": micro}, "\n".join(lines) + "\n"
+
+
+def _summarize_h7(run_dir: Path, h2_rows: list[dict], *, enable_psnr: bool) -> tuple[dict, str]:
+    rows = _load_stage_rows(run_dir, "H7")
+    routing_meta = _find_json_files(run_dir, "H7", "routing_summary.json")
+    if not rows and not routing_meta:
+        return {}, "## 6. H7 External Baselines & Routing\n\n_(no H7 data found)_\n"
+
+    lines = ["## 6. H7 External Baselines & Routing", ""]
+    if routing_meta:
+        for shard_name, info in routing_meta:
+            lines.append(
+                f"- `{shard_name}`: `k_mid={info.get('k_mid')}`, "
+                f"`cal_aggressive_fraction={_fmt_num(info.get('cal_aggressive_fraction'), 3)}`, "
+                f"`cal3_routed_ks={info.get('cal3_routed_ks')}`"
+            )
+        lines.append("")
+
+    # Prefer routing-768's own dense rows if present, otherwise pair against H2 768px dense.
+    h7_dense_exact, h7_dense_fb = _build_dense_lookups(rows, ref_arms=("dense",))
+    h2_dense_exact, h2_dense_fb = _build_dense_lookups(h2_rows, ref_arms=("dense",))
+    combined_fb = {**h2_dense_fb, **h7_dense_fb}
+    combined_exact = {**h2_dense_exact, **h7_dense_exact}
+
+    grp = _summarize_request_groups(rows, ref_lookup_exact=combined_exact, ref_lookup_fallback=combined_fb, enable_psnr=enable_psnr)
+    lines.append(_render_request_table(rows, grp, ref_label="dense"))
+    return {"groups": grp, "routing_summary": routing_meta}, "\n".join(lines) + "\n"
+
+
+def _summarize_h5(run_dir: Path) -> tuple[dict, str]:
+    comp_path = run_dir / "H5" / "completion.json"
+    if not comp_path.is_file():
+        return {}, "## 7. H5 Nsight Compute (Optional)\n\n_(not run)_\n"
+    comp = _read_json(comp_path)
+    lines = [
+        "## 7. H5 Nsight Compute (Optional)",
+        "",
+        f"- status: `{comp.get('status')}` | arms: `{comp.get('arms')}`",
+    ]
+    parsed: dict[str, dict[str, float]] = {}
+    for arm in sorted((comp.get("arms") or {}).keys()):
+        csv_path = run_dir / "H5" / arm / "metrics.csv"
+        if not csv_path.is_file():
+            continue
+        raw_lines = [ln for ln in csv_path.read_text(encoding="utf-8", errors="replace").splitlines() if not ln.startswith("==PROF==") and ln.strip()]
+        metric_totals: dict[str, list[float]] = defaultdict(list)
+        if raw_lines:
+            reader = csv.DictReader(raw_lines)
+            for row in reader:
+                m_name = row.get("Metric Name")
+                m_val = row.get("Metric Value")
+                if not m_name or not m_val:
+                    continue
+                try:
+                    metric_totals[m_name].append(float(str(m_val).replace(",", "")))
+                except ValueError:
+                    continue
+        if metric_totals:
+            parsed[arm] = {k: sum(v) if k.endswith(".sum") else mean(v) for k, v in metric_totals.items()}
+    if parsed:
+        m_rows = [[arm, metric, _fmt_num(val, 2)] for arm, metrics in parsed.items() for metric, val in sorted(metrics.items())]
+        lines.append("\n" + _md_table(["arm", "metric", "value"], m_rows))
+    return {"completion": comp, "parsed_metrics": parsed}, "\n".join(lines) + "\n"
+
+
+def summarize_run(run_dir: Path, *, enable_psnr: bool = True) -> tuple[str, dict]:
+    """Build complete Markdown + structured summary dict for a Track H v5 run directory."""
+    run_dir = run_dir.resolve()
+    overview_data, overview_md = _summarize_overview(run_dir)
+
+    main_sections = []
+    main_data: dict[str, Any] = {}
+    h2_rows_cache: list[dict] = []
+    for stage, title in (("H1", "Qwen"), ("H2", "FLUX"), ("H3", "LongCat")):
+        rows = _load_stage_rows(run_dir, stage)
+        if stage == "H2":
+            h2_rows_cache = rows
+        exact_ref, fb_ref = _build_dense_lookups(rows, ref_arms=("dense",))
+        grp = _summarize_request_groups(rows, ref_lookup_exact=exact_ref, ref_lookup_fallback=fb_ref, enable_psnr=enable_psnr)
+        main_data[stage] = grp
+        main_sections.append(f"### {stage} ({title})\n" + _render_request_table(rows, grp, ref_label="dense"))
+
+    main_md = "## 2. Main Speed, Memory & Paired Dense Quality (H1, H2, H3)\n\n" + "\n".join(main_sections)
+    sess_data, sess_md = _summarize_sessions_and_prewarm(run_dir)
+    h4_data, h4_md = _summarize_h4(run_dir)
+    h6_data, h6_md = _summarize_h6(run_dir, enable_psnr=enable_psnr)
+    h7_data, h7_md = _summarize_h7(run_dir, h2_rows_cache, enable_psnr=enable_psnr)
+    h5_data, h5_md = _summarize_h5(run_dir)
+
+    md = "\n".join([
+        f"# SparseEdit Track H v5 Run Summary (`{run_dir.name}`)",
+        "",
+        overview_md,
+        main_md,
+        sess_md,
+        h4_md,
+        h6_md,
+        h7_md,
+        h5_md,
+    ])
+    payload = {
+        "run_dir": str(run_dir),
+        "overview": overview_data,
+        "main": main_data,
+        "sessions": sess_data,
+        "H4": h4_data,
+        "H6": h6_data,
+        "H7": h7_data,
+        "H5": h5_data,
+    }
+    return md, payload
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return value
+        return "inf" if value > 0 else "-inf" if value < 0 else "nan"
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run_dir", type=Path, help="Path to the completed or partial H20 run directory")
+    parser.add_argument("--out", type=Path, help="Output Markdown path (default: <run_dir>/paper_summary.md)")
+    parser.add_argument("--json-out", type=Path, help="Optional JSON summary output path")
+    parser.add_argument("--no-write", action="store_true", help="Do not write paper_summary.md inside run_dir")
+    parser.add_argument("--no-psnr", action="store_true", help="Skip PIL/numpy pixel diff and PSNR checks")
+    parser.add_argument("--quiet", action="store_true", help="Do not print Markdown summary to stdout")
+    args = parser.parse_args(argv)
+
+    md, payload = summarize_run(args.run_dir, enable_psnr=not args.no_psnr)
+    if not args.no_write:
+        out_path = args.out or (args.run_dir / "paper_summary.md")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(_json_safe(payload), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if not args.quiet:
+        print(md, end="")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
