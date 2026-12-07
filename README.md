@@ -19,14 +19,41 @@ The launcher rebuilds the inputs from the local Arrow snapshot at
 another copy of the snapshot. The checkout contains the case manifests and
 replay traces. All model and dataset access after cloning is offline.
 
-The launcher selects one idle full H20 from the current GPU allocation.
-Use `nvidia-smi -L` to find a physical index for `--gpu` or a UUID for
-`--gpu-uuid`. For a short GPU test, run
+The launcher selects one idle full H20 from the current GPU allocation, or runs
+a dynamic idle-GPU task pool across multiple cards with `--gpus`.
+Use `nvidia-smi -L` to inspect physical indices (`--gpu` / `--gpus`) or UUIDs
+(`--gpu-uuid`).
+
+### Multi-GPU Task Pool (`--gpus`)
+
+```bash
+# Update an existing clone or clone fresh
+git -C "$HOME/sparseedit-track-h-v5" pull --ff-only
+
+# Verify checkout and frozen inputs on CPU
+bash track_h/run_h20.sh --gpus 4,5,6,7 --dry-run --check-inputs
+
+# Formal multi-GPU run (6 model/resolution groups + H4 CPU scoring)
+bash track_h/run_h20.sh --gpus 4,5,6,7
+
+# Short cal3 smoke run
+bash track_h/run_h20.sh --gpus 4,5,6 --run-mode cal3 --stages H1 H2 H3
+```
+
+In `--gpus` mode, idle GPUs in the specified list automatically pull the next
+pending `(model, resolution)` comparison group (`H2-1024`, `H1-1024`, `H2-1536`,
+`H2-768`, `H1-768`, `H3-1024`, plus optional `H5` with `--ncu`). Every group's
+calibration, baseline, and held-out requests stay bound to one physical GPU UUID
+under an exclusive lock, and `H4` verifies per-group UUIDs before sealing one
+combined receipt archive. Use `--gpu-wait-seconds` (default `300`) to configure
+how long the pool waits for busy GPUs before marking pending jobs `BLOCKED`.
+
+For a single-card short GPU test, run
 `bash track_h/run_h20.sh --run-mode cal3 --stages H1 H2 H3`.
 
 The historical interpreter is `/home/hongmin/miniconda3/envs/oracle/bin/python`.
-Set `SPARSEEDIT_H20_PYTHON` to override it. The environment needs `datasets`,
-PyArrow and Pillow for input preparation, and vLLM, Diffusers 0.38.0,
+Set `SPARSEEDIT_H20_PYTHON` to override it. The environment needs PyArrow and
+Pillow for input preparation (`datasets` is optional), and vLLM, Diffusers 0.38.0,
 Transformers 5.5.3, and CUDA PyTorch with
 `aten._flash_attention_forward` for inference. The launcher uses
 `TORCH_SDPA` and runs a CUDA preflight before loading a model.

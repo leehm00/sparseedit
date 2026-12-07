@@ -177,21 +177,41 @@ def regimes(dimensions, profile, fixed):
     return results
 
 
+def stage_group_uuid(directory, stage, side, bindings):
+    if "shards" in stage:
+        shard_info = stage["shards"][str(side)]
+        shard_completion = (directory / shard_info["path"]).resolve()
+        if not shard_completion.is_relative_to(directory.resolve()) or sha(shard_completion) != shard_info["sha256"]:
+            raise ValueError(f"Shard receipt checksum differs: {directory.name}-{side}")
+        shard_receipt = verify_receipt(shard_completion)
+        if shard_receipt.get("status") != "PASS" or shard_receipt.get("declared_scope", {}).get("resolutions") != [side]:
+            raise ValueError(f"Shard receipt scope or status invalid: {directory.name}-{side}")
+        bindings[f"{directory.name}-{side}"] = shard_info["sha256"]
+        return check_session_devices([shard_info["gpu_uuid"], shard_receipt["gpu_uuid"]])
+    return check_session_devices([stage["gpu_uuid"]])
+
+
 def score_h4(root, roofline):
     try:
         c3 = read(roofline)
-        groups, uuids, bindings = {}, [], {"a40_roofline": sha(roofline)}
+        groups, bindings, group_devices = {}, {"a40_roofline": sha(roofline)}, {}
+        sharded = False
         for phase, models in PATHS.items():
             directory = root / phase
             stage = verify_receipt(directory / "completion.json")
-            requests = directory / "requests.json"
-            uuids.append(stage["gpu_uuid"])
             bindings[phase] = sha(directory / "completion.json")
+            if "shards" in stage:
+                sharded = True
+            all_rows = read(directory / "requests.json")
             for model, paths in models.items():
-                all_rows = read(requests)
-                uuids.extend(row["gpu_uuid"] for row in all_rows)
                 for side in (768, 1024):
+                    expected_uuid = stage_group_uuid(directory, stage, side, bindings)
                     rows = [row for row in all_rows if row["resolution"] == side]
+                    if not rows:
+                        raise ValueError(f"Missing {phase} rows for resolution {side}")
+                    group_uuid = check_session_devices([expected_uuid, *(row["gpu_uuid"] for row in rows)])
+                    model_id = f"{model}_{side}"
+                    group_devices[model_id] = group_uuid
                     for fixed_arm, online_arm, profile in paths:
                         fixed = [row for row in rows if (row["split"], row["arm"]) == ("cal3", fixed_arm)]
                         holdout = [row for row in rows if (row["split"], row["arm"]) == ("online_heldout", online_arm)]
@@ -202,15 +222,21 @@ def score_h4(root, roofline):
                         ]
                         result = predict_group([fixed_features(row) for row in fixed],
                                                [online_features(row) for row in holdout], reuse)
-                        model_id = f"{model}_{side}"
                         result["regimes"] = regimes(c3["model_dimensions"][model_id], profile, fixed)
                         result["a40_affine_fits"] = {
                             key: value for key, value in c3["final_affine_fits"].items() if key.startswith(f"{model_id}:")
                         }
+                        result["gpu_uuid"] = group_uuid
                         groups[f"{model_id}:{online_arm}"] = result
+        unique_uuids = sorted(set(group_devices.values()))
+        if not sharded:
+            single_uuid = check_session_devices(list(group_devices.values()))
+        else:
+            single_uuid = unique_uuids[0] if len(unique_uuids) == 1 else None
         return {"status": "PASS" if all(v["status"] == "PASS" for v in groups.values()) else "FAIL",
                 "protocol": "Hopper-calibrated transfer",
-                "gpu_uuid": check_session_devices(uuids), "threshold_mape_pct": 5,
+                "gpu_uuid": single_uuid, "gpu_uuids": unique_uuids,
+                "group_gpu_uuids": group_devices, "threshold_mape_pct": 5,
                 "groups": groups, "input_sha256": bindings}
     except (OSError, ValueError, KeyError, TypeError) as error:
         return {"status": "BLOCKED", "reason": str(error)}

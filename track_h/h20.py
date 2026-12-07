@@ -10,7 +10,44 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 from uuid import uuid4
+
+
+def patch_multiprocess_resource_tracker():
+    """Avoid Python 3.12 RLock._recursion_count AttributeError in multiprocess."""
+    rt = sys.modules.get("multiprocess.resource_tracker")
+    if rt is None:
+        return False
+    tracker = getattr(rt, "_resource_tracker", None)
+    tracker_cls = getattr(rt, "ResourceTracker", None)
+    if tracker_cls is None:
+        return False
+    lock = getattr(tracker, "_lock", None) if tracker is not None else None
+    if lock is not None and hasattr(lock, "_recursion_count"):
+        return False
+    if tracker is None and hasattr(threading.RLock(), "_recursion_count"):
+        return False
+
+    def _safe_stop_locked(
+        self,
+        close=os.close,
+        waitpid=os.waitpid,
+        waitstatus_to_exitcode=getattr(os, "waitstatus_to_exitcode", None),
+    ):
+        lock_obj = getattr(self, "_lock", None)
+        if lock_obj is not None and hasattr(lock_obj, "_recursion_count"):
+            if lock_obj._recursion_count() > 1:
+                return self._reentrant_call_error()
+        if self._fd is None or self._pid is None:
+            return
+        close(self._fd)
+        self._fd = None
+        waitpid(self._pid, 0)
+        self._pid = None
+
+    tracker_cls._stop_locked = _safe_stop_locked
+    return True
 
 
 DATA = Path("/data7/homie")

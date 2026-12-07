@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Measure resident single-model requests on the UUID assigned by Track H."""
 import argparse
+import atexit
 from datetime import datetime, timezone
 import importlib
 import json
@@ -291,7 +292,7 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
                                 capture_ms=measured_capture_ms), result.trace
 
 
-def qwen(out, model, formal):
+def qwen(out, model, formal, resolutions):
     import torch
     from PIL import Image
     from track_h_qwen.native import patch
@@ -312,7 +313,7 @@ def qwen(out, model, formal):
     sets.append(("online_cal3", .2, cal, 1))
     if formal:
         sets.extend([("heldout", .2, test, 2), ("online_heldout", .2, test, 2)])
-    for side in STAGES["H1"]["resolutions"]:
+    for side in resolutions:
       with torch.inference_mode(), patch(module, "calculate_dimensions",
                                           lambda original: lambda _area, ratio: original(side * side, ratio)):
         for split, ratio, cases, reps in sets:
@@ -563,7 +564,7 @@ def flux_idle(out, model, uuid, cases, side):
         return summary
 
 
-def flux(out, model, formal):
+def flux(out, model, formal, resolutions):
     from h2_runtime.flux_native import load_bundle, native_worker, verify_model
 
     root = ASSETS / "flux"
@@ -580,7 +581,7 @@ def flux(out, model, formal):
                   encoder_residency="resident")
     rows = []
     sessions = []
-    for side in plan["resolutions"]:
+    for side in resolutions:
         with native_worker(model, **common) as worker:
             budgets = RATIOS if side in plan["online_resolutions"] else (.2,)
             sets = [("cal3", ratio, cal, 1) for ratio in budgets]
@@ -644,7 +645,8 @@ def flux(out, model, formal):
                                                arm="online_serial", wall=wall, timing=timing, out=out))
     write(out / "sessions.json", sessions)
     write(out / "requests.json", rows)
-    idle = [flux_idle(out, model, uuid, cal, side) for side in plan["idle_prewarm_resolutions"]]
+    idle = [flux_idle(out, model, uuid, cal, side) for side in resolutions
+            if side in plan["idle_prewarm_resolutions"]]
     if any(row["status"] != "PASS" for row in idle):
         return "FAIL"
     return "PASS"
@@ -722,10 +724,12 @@ def longcat(out, model, formal):
 
 
 def execute(args, out):
+    resolutions = ([args.resolution] if args.resolution is not None
+                   else STAGES[args.stage]["resolutions"])
     if args.stage == "H1":
-        write(out / "requests.json", qwen(out, args.model, args.mode == "formal"))
+        write(out / "requests.json", qwen(out, args.model, args.mode == "formal", resolutions))
     elif args.stage == "H2":
-        return flux(out, args.model, args.mode == "formal")
+        return flux(out, args.model, args.mode == "formal", resolutions)
     elif args.stage == "H3":
         write(out / "requests.json", longcat(out, args.model, args.mode == "formal"))
     else:
@@ -739,17 +743,38 @@ def execute(args, out):
 
 
 def main():
+    from h20 import patch_multiprocess_resource_tracker
+
+    atexit.register(patch_multiprocess_resource_tracker)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=tuple(STAGES))
+    parser.add_argument("stage", choices=(*STAGES, "H5"))
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--model", type=Path)
     parser.add_argument("--mode", required=True, choices=("cal3", "formal"))
+    parser.add_argument("--resolution", type=int)
+    parser.add_argument("--stage-dir", type=Path)
     args = parser.parse_args()
-    out = args.output / args.stage
-    out.mkdir()
-    receipt = dict(phase=args.stage, status="FAILED", declared_scope=STAGES[args.stage],
+    if args.stage == "H5":
+        from ncu_step import run
+
+        status = run(args.model, args.stage_dir or args.output / args.stage, os.environ.copy())
+        return 0 if status in ("PASS", "SKIPPED") else 1
+    scope = STAGES[args.stage].copy()
+    if args.resolution is not None:
+        if args.resolution not in scope["resolutions"] or args.stage == "H4":
+            parser.error("unsupported stage resolution")
+        scope["resolutions"] = [args.resolution]
+        for key in ("online_resolutions", "idle_prewarm_resolutions"):
+            if key in scope:
+                scope[key] = [side for side in scope[key] if side == args.resolution]
+    gpu_uuid = os.environ.get("CUDA_VISIBLE_DEVICES") or None
+    if args.stage != "H4" and not gpu_uuid:
+        raise RuntimeError(f"Stage {args.stage} requires a bound CUDA_VISIBLE_DEVICES GPU UUID")
+    out = args.stage_dir or args.output / args.stage
+    out.mkdir(parents=True)
+    receipt = dict(phase=args.stage, status="FAILED", declared_scope=scope,
                    started_utc=datetime.now(timezone.utc).isoformat(),
-                   gpu_uuid=os.environ["CUDA_VISIBLE_DEVICES"],
+                   gpu_uuid=gpu_uuid,
                    package_manifest_sha256=sha(ROOT / "package_manifest.json"))
     begin = time.perf_counter()
     try:

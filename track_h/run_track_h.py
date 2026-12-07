@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Execute the SparseEdit Track H v5 experiment on one physical H20."""
+"""Execute the SparseEdit Track H v5 experiment on one or more physical H20s."""
 import argparse
-import csv
+import atexit
 from contextlib import contextmanager
+import csv
 from datetime import datetime, timezone
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +22,7 @@ from h20_assets import DEFAULT_DATASET, asset_png, prepared_assets
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+LOCK_ROOT = Path("/tmp")
 STAGES = {
     "H1": {"model": "qwen", "resolutions": [768, 1024],
            "fixed_arms": ["dense", "dense_graph", "direct", "ready", "cond_persist_b1", "varlen_joint_cfg_b2"],
@@ -51,6 +54,16 @@ DEFAULT_OUTPUT = Path("/data7/homie/data/flux/results/flux-kontext/sparseedit-tr
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def parse_gpus(value):
+    tokens = [token.strip() for token in value.split(",")]
+    if not tokens or any(not re.fullmatch(r"0|[1-9][0-9]*", token) for token in tokens):
+        raise ValueError("--gpus requires comma-separated distinct nonnegative physical GPU indices, e.g. 4,5,6,7")
+    indices = [int(token) for token in tokens]
+    if len(indices) != len(set(indices)):
+        raise ValueError("--gpus requires comma-separated distinct nonnegative physical GPU indices, e.g. 4,5,6,7")
+    return indices
 
 
 def inspect_package():
@@ -91,18 +104,18 @@ def check_device(uuid):
 
 @contextmanager
 def admit_gpu(index, uuid):
-    from h20 import available_devices
+    import h20
 
-    devices = available_devices()
+    devices = h20.available_devices()
     selected = [candidate for ordinal, candidate in devices.items()
                 if (index is None or index == ordinal) and (uuid is None or uuid == candidate)]
     failures = []
     for candidate in selected:
-        with (Path("/tmp") / f"gpu-{candidate}.lock").open("a") as lock:
+        with (LOCK_ROOT / f"gpu-{candidate}.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 receipt = check_device(candidate)
-                if candidate not in available_devices().values():
+                if candidate not in h20.available_devices().values():
                     raise ValueError(f"GPU {candidate} is outside the current allocation")
             except (ValueError, BlockingIOError) as error:
                 failures.append(str(error))
@@ -112,32 +125,65 @@ def admit_gpu(index, uuid):
     raise RuntimeError("No idle 96 GB H20 is available in the selected allocation." + " ".join(failures))
 
 
-def run(args, stages, plan, assets):
-    from h20 import cuda_probe, environment
-    from hopper_io import seal_result, sha, write
+@contextmanager
+def lease_gpu(uuid):
+    import h20
+    from gpu_pool import GPUUnavailable
 
-    out = (args.output or DEFAULT_OUTPUT / f"h20-v5-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}").resolve()
-    if out.resolve().is_relative_to(ROOT):
+    with (LOCK_ROOT / f"gpu-{uuid}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            device = check_device(uuid)
+            if uuid not in h20.available_devices().values():
+                raise ValueError(f"GPU {uuid} is outside the current allocation")
+        except (ValueError, BlockingIOError) as error:
+            raise GPUUnavailable(str(error)) from error
+        yield device
+
+
+def _prepare_output(requested):
+    out = (requested or DEFAULT_OUTPUT / f"h20-v5-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}").resolve()
+    if out.is_relative_to(ROOT.resolve()):
         raise ValueError("choose an output directory outside the package")
     out.mkdir(parents=True)
+    return out
+
+
+def _stage_env(assets, cuda_visible):
+    env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": cuda_visible,
+        "VLLM_OMNI_ATTENTION_BACKEND": "TORCH_SDPA",
+        "DIFFUSION_ATTENTION_BACKEND": "TORCH_SDPA",
+        "PYTHONPATH": str(ROOT / "source"),
+        "SPARSEEDIT_H20_ASSETS": str(assets),
+    }
+    env.pop("MASTER_PORT", None)
+    return env
+
+
+def run(args, stages, plan, assets):
+    import h20
+    from hopper_io import seal_result, sha, write
+
+    out = _prepare_output(args.output)
     receipt = {"kind": "sparseedit-track-h-single-gpu-v5", "status": "FAILED", "started_utc": now(),
-               "plan": plan, "environment": environment(), "stages": {}}
+               "plan": plan, "environment": h20.environment(), "stages": {}}
     start = perf_counter()
     try:
         with admit_gpu(args.gpu, args.gpu_uuid) as device:
             receipt["device"] = device
-            receipt["cuda"] = cuda_probe(device["uuid"], out / "cuda_probe.log")
+            receipt["cuda"] = h20.cuda_probe(device["uuid"], out / "cuda_probe.log")
             env = {
-                **os.environ, "CUDA_VISIBLE_DEVICES": device["uuid"], "SPARSEEDIT_GPU_INDEX": str(device["index"]),
-                "SPARSEEDIT_SINGLE_REQUEST": "1", "VLLM_OMNI_ATTENTION_BACKEND": "TORCH_SDPA",
-                "DIFFUSION_ATTENTION_BACKEND": "TORCH_SDPA", "PYTHONPATH": str(ROOT / "source"),
-                "SPARSEEDIT_H20_ASSETS": str(assets),
+                **_stage_env(assets, device["uuid"]),
+                "SPARSEEDIT_GPU_INDEX": str(device["index"]),
+                "SPARSEEDIT_SINGLE_REQUEST": "1",
             }
             for stage in stages:
                 begin = perf_counter()
                 with (out / f"{stage}.log").open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
-                           "--output", str(out.resolve()), "--mode", args.run_mode]
+                           "--output", str(out), "--mode", args.run_mode]
                     if stage != "H4":
                         model = plan["stages"][stage]["model"]
                         cmd.extend(("--model", str(Path(plan["model_paths"][model]).resolve())))
@@ -168,11 +214,188 @@ def run(args, stages, plan, assets):
     return 0 if receipt["status"] == "PASS" else 1
 
 
-def main():
+def run_pool_session(args, stages, plan, assets, gpu_indices):
+    import h20
+    from gpu_pool import GPUUnavailable, collect_shards, run_pool
+    from hopper_io import seal_result, sha, write
+
+    out = _prepare_output(args.output)
+    receipt = {
+        "kind": "sparseedit-track-h-gpu-pool-v5",
+        "status": "FAILED",
+        "started_utc": now(),
+        "plan": plan,
+        "environment": h20.environment(),
+        "devices": {},
+        "cuda": {},
+        "workloads": {},
+        "stages": {},
+    }
+    session_start = perf_counter()
+    try:
+        visible = h20.available_devices()
+        missing = [index for index in gpu_indices if index not in visible]
+        if missing:
+            raise RuntimeError(
+                f"Requested GPU indices {missing} are not available H20 devices; "
+                f"available H20 indices: {sorted(visible)}"
+            )
+        devices = {index: visible[index] for index in gpu_indices}
+        jobs = [dict(job, status="PENDING") for job in plan["workloads"]]
+        gpu_stages = [stage for stage in stages if stage != "H4"]
+        for stage in gpu_stages:
+            (out / stage / "shards").mkdir(parents=True, exist_ok=True)
+
+        def clean_job(job):
+            return {key: value for key, value in job.items() if not key.startswith("_")}
+
+        def progress():
+            tmp = out / ".progress.json.tmp"
+            tmp.write_text(
+                json.dumps(
+                    {"updated_utc": now(), "workloads": [clean_job(job) for job in jobs]},
+                    indent=2, sort_keys=True, allow_nan=False, ensure_ascii=False,
+                ) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, out / "progress.json")
+
+        def start(job, device):
+            key = str(device["index"])
+            if key not in receipt["cuda"]:
+                try:
+                    probe = h20.cuda_probe(device["uuid"], out / f"cuda_probe_gpu{device['index']}.log")
+                except RuntimeError as error:
+                    raise GPUUnavailable(str(error)) from error
+                receipt["devices"][key] = device
+                receipt["cuda"][key] = probe
+
+            if job["stage"] == "H5":
+                cmd = [
+                    sys.executable, "-u", str(HERE / "run_stage.py"), "H5",
+                    "--output", str(out), "--mode", args.run_mode,
+                    "--model", str(Path(plan["model_paths"]["qwen"]).resolve()),
+                    "--stage-dir", str((out / "H5").resolve()),
+                ]
+            else:
+                model = plan["stages"][job["stage"]]["model"]
+                stage_dir = (out / job["stage"] / "shards" / str(job["resolution"])).resolve()
+                cmd = [
+                    sys.executable, "-u", str(HERE / "run_stage.py"), job["stage"],
+                    "--output", str(out), "--mode", args.run_mode,
+                    "--resolution", str(job["resolution"]),
+                    "--stage-dir", str(stage_dir),
+                    "--model", str(Path(plan["model_paths"][model]).resolve()),
+                ]
+
+            env = {
+                **_stage_env(assets, device["uuid"]),
+                "SPARSEEDIT_GPU_INDEX": key,
+                "SPARSEEDIT_SINGLE_REQUEST": "1",
+            }
+            with (out / f"{job['name']}.log").open("x") as log:
+                process = subprocess.Popen(
+                    cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True,
+                )
+            job.update(
+                status="RUNNING",
+                log=f"{job['name']}.log",
+                started_utc=now(),
+                _started_perf=perf_counter(),
+            )
+            print(f"[pool] START {job['name']} on GPU {device['index']} ({device['uuid']})", flush=True)
+            return process
+
+        def complete(job, returncode):
+            wall_seconds = perf_counter() - job.pop("_started_perf")
+            finished_utc = now()
+            path = (
+                out / "H5" / "completion.json"
+                if job["stage"] == "H5"
+                else out / job["stage"] / "shards" / str(job["resolution"]) / "completion.json"
+            )
+            data = json.loads(path.read_text()) if path.is_file() else {}
+            status = data.get("status", "FAILED")
+            if returncode != 0 and (
+                (job["stage"] == "H5" and status in ("PASS", "SKIPPED"))
+                or (job["stage"] != "H5" and status == "PASS")
+            ):
+                status = "FAILED"
+            job.update(
+                status=status,
+                exit_code=returncode,
+                finished_utc=finished_utc,
+                wall_seconds=wall_seconds,
+                completion_sha256=sha(path) if data else None,
+            )
+            print(
+                f"[pool] DONE  {job['name']} on GPU {job['physical_gpu_index']} -> {status} ({wall_seconds:.1f}s)",
+                flush=True,
+            )
+
+        progress()
+        run_pool(jobs, devices, lease_gpu, start, complete, progress, args.gpu_wait_seconds)
+
+        for stage in gpu_stages:
+            stage_jobs = [job for job in jobs if job["stage"] == stage]
+            collected = collect_shards(out, stage, plan["stages"][stage], stage_jobs)
+            receipt["stages"][stage] = {
+                "status": collected["status"],
+                "exit_code": 0 if collected["status"] == "PASS" else 1,
+                "wall_seconds": sum(job.get("wall_seconds", 0.0) for job in stage_jobs),
+                "completion_sha256": collected["completion_sha256"],
+                "shards": collected["shards"],
+            }
+
+        if args.ncu:
+            receipt["optional_H5"] = clean_job(next(job for job in jobs if job["stage"] == "H5"))
+
+        if "H4" in stages:
+            begin = perf_counter()
+            with (out / "H4.log").open("x") as log:
+                cmd = [
+                    sys.executable, "-u", str(HERE / "run_stage.py"), "H4",
+                    "--output", str(out), "--mode", args.run_mode,
+                ]
+                result = subprocess.run(
+                    cmd, stdout=log, stderr=subprocess.STDOUT, env=_stage_env(assets, ""),
+                )
+            path = out / "H4" / "completion.json"
+            data = json.loads(path.read_text()) if path.is_file() else {}
+            receipt["stages"]["H4"] = {
+                "status": data.get("status", "FAILED"),
+                "exit_code": result.returncode,
+                "wall_seconds": perf_counter() - begin,
+                "completion_sha256": sha(path) if data else None,
+            }
+
+        receipt["workloads"] = {job["name"]: clean_job(job) for job in jobs}
+        terminal = {stage["status"] for stage in receipt["stages"].values()}
+        receipt["status"] = "PASS" if terminal == {"PASS"} and all(
+            stage["exit_code"] == 0 for stage in receipt["stages"].values()
+        ) else "PARTIAL"
+    except Exception:
+        receipt["traceback"] = traceback.format_exc()
+    receipt.update(finished_utc=now(), wall_seconds=perf_counter() - session_start)
+    write(out / "report.json", receipt)
+    archive, checksum = seal_result(out, receipt)
+    print(archive, checksum, sep="\n")
+    return 0 if receipt["status"] == "PASS" else 1
+
+
+def main(argv=None):
+    from gpu_pool import workloads
+    from h20 import patch_multiprocess_resource_tracker
+
+    atexit.register(patch_multiprocess_resource_tracker)
+
     parser = argparse.ArgumentParser(description=__doc__)
     device = parser.add_mutually_exclusive_group()
     device.add_argument("--gpu", type=int, help="physical H20 card index")
     device.add_argument("--gpu-uuid", help="physical H20 UUID")
+    device.add_argument("--gpus", help="comma-separated physical H20 card indices for dynamic task pool")
+    parser.add_argument("--gpu-wait-seconds", type=float, default=300.0,
+                        help="seconds to wait for a busy GPU before blocking pending pool jobs")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--check-inputs", action="store_true", help="verify all frozen images during dry run")
@@ -183,9 +406,17 @@ def main():
     parser.add_argument("--run-mode", choices=("cal3", "formal"), default="formal")
     for name, path in DEFAULT_MODELS.items():
         parser.add_argument(f"--{name}-model", default=path)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.gpu is not None and args.gpu < 0:
         parser.error("--gpu must be a nonnegative physical index")
+    if not math.isfinite(args.gpu_wait_seconds) or args.gpu_wait_seconds < 0:
+        parser.error("--gpu-wait-seconds must be finite and nonnegative")
+    gpu_indices = None
+    if args.gpus is not None:
+        try:
+            gpu_indices = parse_gpus(args.gpus)
+        except ValueError as error:
+            parser.error(str(error))
     if len(set(args.stages)) != len(args.stages):
         parser.error("duplicate stage selection")
     stages = [stage for stage in STAGES if stage in args.stages]
@@ -195,14 +426,29 @@ def main():
         parser.error("H4 requires a formal run with H1 and H2 observations")
     if "H4" in stages and not {"H1", "H2"}.issubset(stages):
         parser.error("select H1 and H2 with H4 to measure both models' calibration and held-out requests")
+    hardware = (
+        {
+            "family": "H20",
+            "gpu_count": len(gpu_indices),
+            "physical_gpu_indices": gpu_indices,
+            "scheduling": "dynamic_idle_pool",
+        }
+        if gpu_indices is not None
+        else {"family": "H20", "gpu_count": 1, "gpu_index": args.gpu}
+    )
+    selected_stages = {stage: STAGES[stage] for stage in stages}
     plan = {
-        "hardware": {"family": "H20", "gpu_count": 1, "gpu_index": args.gpu},
-        "gpu_uuid": args.gpu_uuid, "run_mode": args.run_mode,
+        "hardware": hardware,
+        "gpu_uuid": args.gpu_uuid,
+        "run_mode": args.run_mode,
         "model_paths": {name: getattr(args, f"{name}_model") for name in DEFAULT_MODELS},
-        "stages": {stage: STAGES[stage] for stage in stages},
+        "stages": selected_stages,
         "optional_H5": {"requested": args.ncu, "model": "qwen", "step": 10},
-        "dataset": str(args.dataset), "assets_override": str(args.assets) if args.assets else None,
+        "dataset": str(args.dataset),
+        "assets_override": str(args.assets) if args.assets else None,
     }
+    if gpu_indices is not None:
+        plan["workloads"] = workloads(selected_stages, args.ncu)
     if (ROOT / "package_manifest.json").exists():
         plan["package_manifest_sha256"] = inspect_package()
     elif not args.dry_run or args.check_inputs:
@@ -215,6 +461,8 @@ def main():
         if args.dry_run:
             print(json.dumps(plan, indent=2))
             return 0
+        if gpu_indices is not None:
+            return run_pool_session(args, stages, plan, assets, gpu_indices)
         return run(args, stages, plan, assets)
 
 

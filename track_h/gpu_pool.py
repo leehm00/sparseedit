@@ -1,0 +1,226 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Dispatch complete comparison groups to available H20s."""
+
+from collections import deque
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import threading
+from time import perf_counter, sleep
+
+from hopper_io import hashes, sha, write
+
+WORKLOAD_PRIORITY = {
+    "H2-1024": 0,
+    "H1-1024": 1,
+    "H2-1536": 2,
+    "H2-768": 3,
+    "H1-768": 4,
+    "H3-1024": 5,
+    "H5": 6,
+}
+
+
+class GPUUnavailable(RuntimeError):
+    pass
+
+
+def workloads(stages, include_ncu):
+    jobs = [
+        dict(name=f"{stage}-{side}", stage=stage, resolution=side)
+        for stage, scope in stages.items()
+        if stage != "H4"
+        for side in scope["resolutions"]
+    ]
+    if include_ncu:
+        jobs.append(dict(name="H5", stage="H5", resolution=768))
+    return sorted(jobs, key=lambda job: WORKLOAD_PRIORITY.get(job["name"], 99))
+
+
+def _rewrite_session_entry(entry, relative):
+    correctness = entry.get("correctness")
+    if isinstance(correctness, dict) and isinstance(correctness.get("paths"), dict):
+        return {
+            **entry,
+            "correctness": {
+                **correctness,
+                "paths": {
+                    key: (relative / value).as_posix()
+                    for key, value in correctness["paths"].items()
+                },
+            },
+        }
+    return entry
+
+
+def collect_shards(out, stage, scope, records):
+    directory = out / stage
+    directory.mkdir(parents=True, exist_ok=True)
+    rows, sessions, shards = [], [], {}
+    for job in records:
+        side = job["resolution"]
+        relative = Path("shards") / str(side)
+        shard = directory / relative
+        completion = shard / "completion.json"
+        if not completion.is_file():
+            continue
+        witness = json.loads(completion.read_text())
+        if (witness.get("gpu_uuid") != job.get("gpu_uuid")
+                or not job.get("gpu_uuid")
+                or witness.get("declared_scope", {}).get("resolutions") != [side]):
+            raise ValueError(f"incorrect shard binding for {stage}-{side}")
+        shards[str(side)] = dict(
+            path=completion.relative_to(directory).as_posix(),
+            sha256=sha(completion),
+            gpu_uuid=job["gpu_uuid"],
+            status=witness["status"],
+        )
+        requests_path = shard / "requests.json"
+        if requests_path.is_file():
+            for row in json.loads(requests_path.read_text()):
+                if row["gpu_uuid"] != job["gpu_uuid"] or row["resolution"] != side:
+                    raise ValueError(f"incorrect request binding for {stage}-{side}")
+                rows.append({**row, "png": (relative / row["png"]).as_posix()})
+        sessions_path = shard / "sessions.json"
+        if sessions_path.is_file():
+            for entry in json.loads(sessions_path.read_text()):
+                sessions.append(_rewrite_session_entry(entry, relative))
+
+    write(directory / "requests.json", rows)
+    if sessions:
+        write(directory / "sessions.json", sessions)
+
+    expected_sides = {str(side) for side in scope["resolutions"]}
+    all_passed = (
+        bool(records)
+        and all(job.get("status") == "PASS" for job in records)
+        and set(shards) == expected_sides
+        and all(info["status"] == "PASS" for info in shards.values())
+    )
+    if all_passed:
+        status = "PASS"
+    elif any(info["status"] == "PASS" for info in shards.values()) or rows:
+        status = "PARTIAL"
+    else:
+        status = "FAILED"
+
+    review_lines = [f"# Stage {stage}", "", f"Status `{status}`.", ""]
+    for side_key, info in sorted(shards.items()):
+        review_lines.append(
+            f"- `{stage}-{side_key}`: `{info['status']}` on `{info['gpu_uuid']}`"
+        )
+    if not shards:
+        review_lines.append("No completed shards were collected.")
+    (directory / "review.md").write_text("\n".join(review_lines) + "\n", encoding="utf-8")
+
+    unique_uuids = sorted({info["gpu_uuid"] for info in shards.values() if info.get("gpu_uuid")})
+    receipt = dict(
+        phase=stage,
+        status=status,
+        declared_scope=scope,
+        shards=shards,
+        gpu_uuids=unique_uuids,
+    )
+    if len(unique_uuids) == 1:
+        receipt["gpu_uuid"] = unique_uuids[0]
+    receipt["output_sha256"] = hashes(directory)
+    write(directory / "completion.json", receipt)
+    return dict(
+        status=status,
+        completion_sha256=sha(directory / "completion.json"),
+        shards=shards,
+    )
+
+
+def run_pool(jobs, devices, lease_gpu, start, complete, progress, wait_seconds, *, poll_seconds=5.0):
+    pending = deque(jobs)
+    device_map = dict(devices)
+    active = {}
+    unavailable = {}
+    idle_since = perf_counter()
+
+    previous_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        def handle_sigterm(_signum, _frame):
+            raise SystemExit(143)
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, handle_sigterm)
+
+    try:
+        while pending or active:
+            for index, (job, process, lease) in list(active.items()):
+                if process.poll() is None:
+                    continue
+                lease.close()
+                del active[index]
+                complete(job, process.returncode)
+                progress()
+                idle_since = perf_counter()
+            for index, uuid in list(device_map.items()):
+                if not pending:
+                    break
+                if uuid is None or index in active:
+                    continue
+                lease = ExitStack()
+                with lease:
+                    try:
+                        device = lease.enter_context(lease_gpu(uuid))
+                    except GPUUnavailable as error:
+                        unavailable[index] = str(error)
+                        continue
+                    job = pending.popleft()
+                    job.update(physical_gpu_index=index, gpu_uuid=uuid)
+                    try:
+                        process = start(job, device)
+                    except GPUUnavailable as error:
+                        unavailable[index] = str(error)
+                        device_map[index] = None
+                        job.pop("physical_gpu_index", None)
+                        job.pop("gpu_uuid", None)
+                        pending.appendleft(job)
+                        progress()
+                        continue
+                    idle_since = perf_counter()
+                    active[index] = (job, process, lease.pop_all())
+                    unavailable.pop(index, None)
+                    progress()
+            if not active and pending:
+                no_healthy_devices = not any(u is not None for u in device_map.values())
+                if no_healthy_devices or perf_counter() - idle_since >= wait_seconds:
+                    error_msg = (
+                        "No selected GPU passed CUDA preflight"
+                        if no_healthy_devices
+                        else "No selected GPU became idle"
+                    )
+                    for job in pending:
+                        job.update(status="BLOCKED", error=error_msg, unavailable_gpus=dict(unavailable))
+                    progress()
+                    return
+            if pending or active:
+                sleep(poll_seconds)
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        for job, process, lease in active.values():
+            stop_process(process)
+            job.update(status="INTERRUPTED")
+            lease.close()
+        if active:
+            progress()
+
+
+def stop_process(process):
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            break
+        try:
+            process.wait(timeout=10)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    process.wait()
