@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Measure resident single-model requests on the UUID assigned by Track H."""
+import argparse
+from datetime import datetime, timezone
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+from statistics import mean
+import subprocess
+import sys
+import time
+import traceback
+
+from hopper_io import hashes, sha, write
+from run_track_h import ROOT, STAGES
+sys.path.insert(0, str(ROOT / "scripts"))
+
+ASSETS = Path(os.environ.get("SPARSEEDIT_H20_ASSETS", ROOT / "assets"))
+RATIOS = (0.1, 0.2, 0.35)
+SEED = 110
+FULL_STEPS = tuple(range(8)) + (23,)
+FLUX_CAP = {"sparseedit_pack": None, "sparseedit_pad64": 64, "online_pack": None, "online_pad64": 64}
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def cell(out, side, split, ratio, rep, tag, arm):
+    path = out / str(side) / split / f"k{round(100 * ratio):02d}" / f"rep{rep}" / tag / arm
+    path.mkdir(parents=True)
+    return path
+
+
+def record(path, *, case, side, split, ratio, rep, arm, wall, timing, out):
+    row = dict(
+        source_id=case["source_pixel_sha256"], case_tag=case["case_tag"], resolution=side,
+        split=split, ratio=ratio, repetition=rep, arm=arm, request_wall_ms=wall,
+        png=str((path / "output.png").relative_to(out)), png_sha256=sha(path / "output.png"),
+        instruction=case["instruction"], gpu_uuid=os.environ["CUDA_VISIBLE_DEVICES"], **timing,
+    )
+    write(path / "record.json", row)
+    print(side, split, ratio, rep, case["case_tag"], arm, wall, flush=True)
+    return row
+
+
+def frozen_cases(bundle, group):
+    rows = read(bundle / "bundle.json")["cases"][group]
+    return [dict(row, input_path=bundle / "inputs" / row["input_filename"],
+                 input_sha256=row["prepared_sha256"]) for row in rows]
+
+
+def cohort(cal, independent, heldout):
+    for group, size in ((cal, 3), (independent, 6), (heldout, 48)):
+        if len(group) != size:
+            raise ValueError(f"expected {size} frozen cases, observed {len(group)}")
+        for case in group:
+            if sha(case["input_path"]) != case["input_sha256"]:
+                raise ValueError(f"frozen input differs for {case['case_tag']}")
+    for key in ("source_pixel_sha256", "case_tag"):
+        if len({row[key] for row in cal + independent + heldout}) != 57:
+            raise ValueError(f"cal3, independent6 and holdout must be disjoint by {key}")
+
+
+def check_no_foreign_cuda_process():
+    devices = subprocess.check_output(
+        ["nvidia-smi", "-i", os.environ["CUDA_VISIBLE_DEVICES"], "--query-compute-apps=pid",
+         "--format=csv,noheader,nounits"], text=True, timeout=30,
+    )
+    foreign = {int(pid) for pid in devices.splitlines() if pid.strip()} - {os.getpid()}
+    if foreign:
+        raise RuntimeError(f"foreign CUDA processes share the selected H20: {sorted(foreign)}")
+
+
+def step_stats(actions, values, *, capture_steps=(), reuse_values=()):
+    if len(actions) != 28 or set(actions) - {"full", "sparse", "reuse"}:
+        raise ValueError("invalid 28-step device trace")
+    computed = tuple(action for action in actions if action != "reuse")
+    if len(computed) != len(values):
+        raise ValueError("CUDA event count differs from the executed forwards")
+    full = [value for action, value in zip(computed, values) if action == "full"]
+    sparse = [value for step, value in zip((i for i, action in enumerate(actions) if action != "reuse"), values)
+              if actions[step] == "sparse" and step not in capture_steps]
+    if not full:
+        raise ValueError("request omitted full denoising steps")
+    return dict(full_steps=len(full), sparse_steps=len(sparse), reuse_steps=actions.count("reuse"),
+                dense_step_ms=mean(full), sparse_step_ms=mean(sparse) if sparse else None,
+                reuse_step_ms=mean(reuse_values) if reuse_values else 0,
+                computed_forward_ms=sum(values))
+
+
+def native_stats(metadata, actions, values, **kwargs):
+    data = step_stats(actions, values, **kwargs)
+    if metadata.get("graph_fallbacks"):
+        raise ValueError("native sparse graph reported a fallback")
+    return data
+
+
+def event_values(metadata, actions):
+    values = {
+        int(row["name"].split(":", 1)[0][4:]): row["milliseconds"]
+        for row in metadata["device_events"] if row["name"].startswith("step")
+    }
+    return [values[i] for i, action in enumerate(actions) if action != "reuse"]
+
+
+def reuse_values(metadata, actions):
+    return [row["milliseconds"] for row in metadata["device_events"]
+            if re.match(r"step\d+:", row["name"])
+            and actions[int(row["name"].split(":", 1)[0][4:])] == "reuse"]
+
+
+def model_features(stats, wall, *, trials, capture_ms):
+    spare = max(0, wall - stats["computed_forward_ms"] - stats["reuse_step_ms"] * stats["reuse_steps"])
+    stats.update(capture_trials=trials, capture_wall_ms=capture_ms,
+                 request_overhead_ms=spare)
+    return stats
+
+
+def verify_sparse(actions, metadata, expected):
+    if tuple(i for i, action in enumerate(actions) if action == "full") != FULL_STEPS:
+        raise ValueError("SparseEdit fixed warmup/refresh schedule changed")
+    if expected and sum(metadata["graph_replays"].values()) != actions.count("sparse") * expected:
+        raise ValueError("unexpected sparse graph replay count")
+
+
+def fixed_mask_identity(current, expected):
+    return [(a.action, a.indices) for a in current.steps] == [(b.action, b.indices) for b in expected.steps]
+
+
+def second_order(items, repetition):
+    return items if repetition % 2 == 0 else items[::-1]
+
+
+def qwen_model(torch, path):
+    from track_h_qwen.native import load_pipeline
+
+    for line in (ROOT / "config/qwen_model.sha256").read_text().splitlines():
+        checksum, name = line.split(maxsplit=1)
+        if sha(path / name) != checksum:
+            raise ValueError(f"Qwen checkpoint file differs: {name}")
+    return load_pipeline(torch, path)
+
+
+def qwen_dense(torch, pipeline, options, image, prompt, path, graph):
+    from track_h_qwen.native import patch
+
+    calls = 0
+    graphs, events = {}, []
+
+    def decorate(original):
+        def forward(**kwargs):
+            nonlocal calls
+            branch = calls % 2
+            if branch == 0:
+                start = torch.cuda.Event(enable_timing=True)
+                start.record()
+                events.append([start])
+            if graph:
+                if branch not in graphs:
+                    static = dict(kwargs)
+                    for key in ("hidden_states", "timestep"):
+                        static[key] = kwargs[key].clone()
+                    stream = torch.cuda.Stream()
+                    current = torch.cuda.current_stream()
+                    stream.wait_stream(current)
+                    with torch.cuda.stream(stream):
+                        original(**static)
+                    current.wait_stream(stream)
+                    replay = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(replay, stream=stream):
+                        output = original(**static)
+                    graphs[branch] = (static, replay, output)
+                static, replay, output = graphs[branch]
+                for key in ("hidden_states", "timestep"):
+                    static[key].copy_(kwargs[key])
+                replay.replay()
+            else:
+                output = original(**kwargs)
+            if branch == 1:
+                end = torch.cuda.Event(enable_timing=True)
+                end.record()
+                events[-1].append(end)
+            calls += 1
+            return output
+
+        return forward
+
+    def release_before_decode(original):
+        def decode(*args, **kwargs):
+            graphs.clear()
+            return original(*args, **kwargs)
+        return decode
+
+    check_no_foreign_cuda_process()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    with patch(pipeline.transformer, "forward", decorate), patch(pipeline.vae, "decode", release_before_decode):
+        result = pipeline(image=image, prompt=prompt, negative_prompt=" ", **options)
+    torch.cuda.synchronize()
+    wall = (time.perf_counter() - start) * 1000
+    if calls != 56:
+        raise ValueError(f"expected 56 dense forwards, observed {calls}")
+    check_no_foreign_cuda_process()
+    result.images[0].save(path / "output.png")
+    steps = [start.elapsed_time(end) for start, end in events]
+    return wall, {**step_stats(["full"] * 28, steps),
+                  "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+                  "peak_reserved_bytes": torch.cuda.max_memory_reserved()}
+
+
+def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace, *, forced=None, session=None):
+    from track_h_qwen.native import patch
+    from track_h_qwen.frozen.qwen_image.sparseedit_native_pipeline import QwenSparseDenoiser
+    from track_h_qwen.frozen.qwen_image.sparseedit_native_runtime import QwenSparseEditConfig
+
+    online = arm in ("online_kb", "online_serial", "forced_graph", "forced_eager", "forced_serial")
+    joint = arm in ("varlen_joint_cfg_b2", "online_kb", "forced_graph", "forced_eager")
+    graph = joint and arm != "forced_eager"
+    config = QwenSparseEditConfig(ratio=ratio)
+    mode = "direct" if arm == "direct" else "ready"
+    if online:
+        from qwen_session import H20QwenDenoiser
+
+        variant = "graph" if graph else "eager" if joint else "serial"
+        denoiser = H20QwenDenoiser(pipeline, config, variant=variant, forced=forced, session=session)
+    else:
+        denoiser = QwenSparseDenoiser(pipeline, config, mode=mode, freeze_text=joint or arm == "cond_persist_b1",
+                                      graph=graph, joint_cfg=joint)
+
+    def release_before_decode(original):
+        def decode(*args, **kwargs):
+            if denoiser.step != 27 or denoiser.branch_order:
+                raise ValueError("cache release preceded the final scheduler step")
+            denoiser.release_context()
+            return original(*args, **kwargs)
+        return decode
+
+    check_no_foreign_cuda_process()
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+    with patch(pipeline.vae, "decode", release_before_decode):
+        result = denoiser.run(image=image, prompt=prompt, negative_prompt=" ", fixed_trace=trace, **options)
+    check_no_foreign_cuda_process()
+    metadata = result.metadata
+    if trace and not fixed_mask_identity(result.trace, trace):
+        raise ValueError("Qwen fixed trace changed")
+    if forced is not None:
+        expected = [(step.action, step.indices) for step, _ in forced]
+        if expected != [(step.action, step.indices) for step in result.trace.steps]:
+            raise ValueError("Qwen forced replay changed indices or actions")
+        if len(denoiser.finite) != 28 or not torch.stack(denoiser.finite).all().item():
+            raise ValueError("Qwen forced replay produced nonfinite latents")
+    actions = metadata["step_actions"]
+    verify_sparse(actions, metadata, 0)
+    if metadata["joint_cfg"] is not joint or metadata["graph_requested"] is not graph:
+        raise ValueError(f"Qwen CFG or graph execution differs for {arm}")
+    sparse_steps = actions.count("sparse")
+    replays = metadata["graph_replays"]
+    if graph:
+        expected = {"joint": sparse_steps}
+        if metadata["compact_attention"] != "varlen" or not metadata["shared_graph_pool"]:
+            raise ValueError("Qwen did not use varlen attention with the shared graph pool")
+    else:
+        expected = dict.fromkeys(replays, 0)
+    if replays != expected:
+        raise ValueError(f"Qwen graph replay counts differ for {arm}: {replays} != {expected}")
+    result.output.images[0].save(path / "output.png")
+    result.trace.save(path / "trace.json")
+    write(path / "execution.json", metadata)
+    capture_steps = metadata.get("capture_step_indices", [])
+    values = event_values(metadata, actions)
+    timing = native_stats(metadata, actions, values, capture_steps=capture_steps,
+                          reuse_values=reuse_values(metadata, actions))
+    timing.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                  peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+                  effective_ratio=result.trace.active_count / result.trace.generated_tokens,
+                  joint_cfg=metadata["joint_cfg"], graph_replays=replays, arithmetic=metadata["arithmetic"],
+                  compact_attention=metadata.get("compact_attention"), shared_graph_pool=metadata.get("shared_graph_pool"),
+                  generated_tokens=result.trace.generated_tokens,
+                  reference_tokens=metadata.get("reference_tokens"), text_tokens=metadata.get("text_tokens"),
+                  trace_path=path.joinpath("trace.json").name, forced_replay=forced is not None)
+    indexed = dict(zip((i for i, action in enumerate(actions) if action != "reuse"), values))
+    wall = metadata["native_request_wall_seconds"] * 1000
+    measured_capture_ms = sum(max(0, indexed[step] - timing["sparse_step_ms"]) for step in capture_steps)
+    return wall, model_features(timing, wall, trials=len(capture_steps),
+                                capture_ms=measured_capture_ms), result.trace
+
+
+def qwen(out, model, formal):
+    import torch
+    from PIL import Image
+    from track_h_qwen.native import patch
+    from track_h_qwen.frozen.qwen_image.sparseedit_native_trace import load_qwen_trace
+
+    cal, independent, test = (
+        frozen_cases(ASSETS / "qwen", "calibration"),
+        frozen_cases(ASSETS / "qwen_independent6", "calibration"),
+        frozen_cases(ASSETS / "qwen", "test"),
+    )
+    cohort(cal, independent, test)
+    pipeline, identity = qwen_model(torch, model)
+    write(out / "model.json", identity)
+    module = importlib.import_module(type(pipeline).__module__)
+    rows = []
+    sessions = []
+    sets = [("cal3", ratio, cal, 1) for ratio in RATIOS]
+    sets.append(("online_cal3", .2, cal, 1))
+    if formal:
+        sets.extend([("heldout", .2, test, 2), ("online_heldout", .2, test, 2)])
+    for side in STAGES["H1"]["resolutions"]:
+      with torch.inference_mode(), patch(module, "calculate_dimensions",
+                                          lambda original: lambda _area, ratio: original(side * side, ratio)):
+        for split, ratio, cases, reps in sets:
+            if split.startswith("online"):
+                arms = [*STAGES["H1"]["online_arms"], "online_serial"]
+            elif ratio != .2:
+                arms = ["varlen_joint_cfg_b2"]
+            else:
+                arms = STAGES["H1"]["fixed_arms"]
+            for rep in range(reps):
+                for case in second_order(cases, rep):
+                    tag = case["case_tag"]
+                    with Image.open(case["input_path"]) as raw:
+                        image = raw.convert("RGB").resize((side, side))
+                    options = dict(height=side, width=side, num_inference_steps=28, true_cfg_scale=4.0,
+                                   guidance_scale=1.0)
+                    witness = out / "traces" / str(side) / f"k{round(ratio*100):02d}" / tag
+                    trace = None
+                    if not split.startswith("online") and not witness.exists():
+                        witness.mkdir(parents=True)
+                        qwen_sparse(
+                            torch, pipeline, {**options, "generator": torch.Generator(device="cuda").manual_seed(SEED)},
+                            image, case["instruction"], witness, ratio, "ready", None,
+                        )
+                    if not split.startswith("online"):
+                        trace = load_qwen_trace(witness / "trace.json")
+                    split_rows = []
+                    for arm in second_order(arms, rep):
+                        target = cell(out, side, split, ratio, rep, tag, arm)
+                        kwargs = {**options, "generator": torch.Generator(device="cuda").manual_seed(SEED)}
+                        if arm in ("dense", "dense_graph"):
+                            wall, timing = qwen_dense(torch, pipeline, kwargs, image, case["instruction"],
+                                                      target, arm == "dense_graph")
+                        else:
+                            wall, timing, _ = qwen_sparse(
+                                torch, pipeline, kwargs, image, case["instruction"], target, ratio, arm, trace,
+                            )
+                        split_rows.append(record(target, case=case, side=side, split=split, ratio=ratio, rep=rep,
+                                                 arm=arm, wall=wall, timing=timing, out=out))
+                    rows.extend(split_rows)
+                    image.close()
+            checkpoint(out, f"{side}_{split}_k{round(ratio*100):02d}_coverage.json",
+                       {"cases": len(cases), "repetitions": reps})
+        for case in cal:
+            sessions.append(qwen_session_case(torch, pipeline, out, side, case))
+    write(out / "sessions.json", sessions)
+    return rows
+
+
+def qwen_session_case(torch, pipeline, out, side, case):
+    from PIL import Image
+    from score_h20_v5 import session_summary
+    from track_h_qwen.frozen.qwen_image.sparseedit_native_trace import load_qwen_trace
+
+    root = out / "sessions" / str(side) / case["case_tag"]
+    observed = {}
+    with Image.open(case["input_path"]) as raw, raw.convert("RGB").resize((side, side)) as image:
+        session = {}
+
+        def run(name, arm, *, forced=None, use_session=False):
+            target = root / name
+            target.mkdir(parents=True)
+            kwargs = dict(height=side, width=side, num_inference_steps=28, true_cfg_scale=4.0, guidance_scale=1.0,
+                          generator=torch.Generator(device="cuda").manual_seed(SEED))
+            wall, timing, trace = qwen_sparse(torch, pipeline, kwargs, image, case["instruction"], target,
+                                              .2, arm, None, forced=forced, session=session if use_session else None)
+            observed[name] = {"request_wall_ms": wall, "png_sha256": sha(target / "output.png"), **timing}
+            return trace, read(target / "execution.json")
+
+        serial_path = out / str(side) / "online_cal3/k20/rep0" / case["case_tag"] / "online_serial"
+        serial_trace = load_qwen_trace(serial_path / "trace.json")
+        decisions = read(serial_path / "execution.json")["budget"]["steps"]
+        forced = list(zip(serial_trace.steps, decisions, strict=True))
+        serial, _ = run("forced_serial", "forced_serial", forced=forced)
+        eager, _ = run("forced_eager", "forced_eager", forced=forced)
+        cold, _ = run("cold", "forced_graph", forced=forced, use_session=True)
+        hot = [run(f"hot{index}", "forced_graph", forced=forced, use_session=True)[0]
+               for index in range(1, 4)]
+        if not all(fixed_mask_identity(applied, serial) for applied in (eager, cold, *hot)):
+            raise ValueError("Qwen forced cold/warm traces differ from their serial reference")
+        if len({observed[name]["png_sha256"] for name in ("cold", "hot1", "hot2", "hot3")}) != 1:
+            raise ValueError("Qwen graph reuse changed a same-seed output")
+    summary = session_summary(observed["forced_eager"], observed["cold"], [observed[f"hot{i}"] for i in range(1, 4)])
+    return {"model": "qwen", "resolution": side, "source_id": case["source_pixel_sha256"],
+            "case_tag": case["case_tag"], "arm": "online_kb", "protocol": "forced matched online trajectory",
+            "correctness": {"trace_equal": True, "finite": True, "paths": {
+                name: str((root / name / "output.png").relative_to(out)) for name in ("forced_serial", "cold")
+            }}, "requests": observed, **summary}
+
+
+def checkpoint(out, name, value):
+    write(out / name, value)
+
+
+def flux_options(ratio, arm, trace, *, collect=False):
+    from h2_runtime.controls import protocol
+
+    if arm == "dense":
+        return "dense", {"sparseedit_return_metadata": True}
+    native = {"direct": "direct_eager", "standard_fastops": "standard_fastops_eager",
+              "trace_witness": "direct_eager"}.get(arm, "full")
+    options = protocol.options(native, trace or "")
+    options.update(sparseedit_ratio=ratio, sparseedit_collect_trace=collect)
+    if arm in FLUX_CAP:
+        online = arm.startswith("online")
+        options.update(
+            sparseedit_cfg_execution="budget" if online else "batched",
+            sparseedit_template_capacity=3 if online else 1,
+            sparseedit_pack_projection=True,
+        )
+        cap = FLUX_CAP[arm]
+        if cap is not None:
+            options["sparseedit_active_text_tokens"] = cap
+    if arm == "online_serial":
+        options["sparseedit_template_capacity"] = 2
+    return "sparseedit", options
+
+
+def run_flux_case(worker, target, case, side, ratio, arm, trace, *, collect=False):
+    from h2_runtime.flux_native import run_native, validate_trace
+
+    method, options = flux_options(ratio, arm, trace, collect=collect)
+    result = run_native(worker, case["input_path"], case["instruction"], side, method, options,
+                        output=target / "output.png")
+    metadata = result["runtime_metadata"]
+    write(target / "execution.json", metadata)
+    wall = result["request_wall_seconds"] * 1000
+    if "encoder_residency" in metadata:
+        ledger = metadata["encoder_residency"]
+        if ledger["mode"] != "resident" or not ledger["encoder_cuda_resident_during_denoise"]:
+            raise ValueError("FLUX encoders left CUDA residency")
+    measured_memory = metadata.get("complete_request_peak_memory", {})
+    memory = dict(
+        peak_allocated_bytes=measured_memory.get("max_memory_allocated"),
+        peak_reserved_bytes=measured_memory.get("max_memory_reserved"),
+    )
+    if collect:
+        payload = validate_trace(metadata["fixed_mask_trace"], side, ratio)
+        write(target / "trace.json", payload)
+    if arm == "dense":
+        if metadata["summary"]["dense_steps"] != 28:
+            raise ValueError("FLUX Dense omitted full steps")
+        return wall, {"full_steps": 28, "sparse_steps": 0, "reuse_steps": 0, **memory}, metadata
+    steps = metadata["step_records"]
+    actions = ["reuse" if not row["transformer_computed"] else "sparse" if row["is_sparse_step"]
+               else "full" for row in steps]
+    if arm.startswith("online"):
+        write(target / "trace.json", {"steps": [
+            {"action": action, "indices": row.get("indices") or []}
+            for action, row in zip(actions, steps, strict=True)
+        ]})
+    timing = metadata["timing"]
+    capture_steps = set(timing.get("capture_step_indices", ()))
+    if arm in FLUX_CAP and not capture_steps:
+        capture_steps = {i for i, row in enumerate(steps) if row.get("graph_captured")}
+    values = [1000 * val for val in timing["step_forward_device_seconds"]]
+    if arm in FLUX_CAP and not capture_steps and any(
+        branch.get("warmup_trials") for branch in metadata["run_config"]["graph"]["branches"].values()
+    ):
+        capture_steps = {actions.index("sparse")}
+    stats = native_stats(metadata, actions, values, capture_steps=capture_steps)
+    stats.update(memory)
+    cfg = metadata["run_config"]
+    if trace:
+        expected = read(trace)
+        if [(row["phase"], row.get("indices")) for row in steps] != [
+            (row["phase"], row.get("indices")) for row in expected["steps"]
+        ]:
+            raise ValueError("FLUX fixed trace changed")
+    if arm in FLUX_CAP:
+        graph = cfg["graph"]
+        if graph["cfg_execution"] != "batched" or graph["total_replays"] != stats["sparse_steps"]:
+            raise ValueError("FLUX Joint-CFG graph scope differs")
+        if not cfg["single_stream_pack_projection"]:
+            raise ValueError("FLUX graph did not use pack_projection")
+        if cfg["cfg_execution_plan"]["kv_allocation"] != "shared_B2_base_with_disjoint_serial_views":
+            raise ValueError("FLUX did not bind both CFG branches to the shared cache")
+        branches = tuple(graph["branches"].values())
+        if not graph["template_reuse"]["pool"]["shared_graph_pool"]:
+            raise ValueError("FLUX did not bind the shared graph pool")
+        reuse = [1000 * val for val in timing["reuse_device_seconds"]]
+        capture_ms = 1000 * sum(b.get("preparation_seconds", 0) for b in branches)
+        trials = sum(b.get("warmup_trials", 0) for b in branches)
+        by_step = dict(zip((i for i, action in enumerate(actions) if action != "reuse"), values))
+        capture_in_forward = sum(max(0, by_step[step] - stats["sparse_step_ms"]) for step in capture_steps)
+        overhead = max(0, wall - stats["computed_forward_ms"] - sum(reuse)
+                       - max(0, capture_ms - capture_in_forward))
+        stats.update(
+            capture_trials=trials,
+            capture_wall_ms=capture_ms,
+            reuse_step_ms=mean(reuse) if reuse else 0,
+            request_overhead_ms=overhead,
+            effective_ratio=cfg["active_token_count"] / cfg["generated_token_count"],
+            generated_tokens=cfg["generated_token_count"],
+            reference_tokens=cfg.get("reference_token_count"),
+            text_tokens=cfg["active_text_prefix"]["full_text_tokens"],
+            active_text_tokens=cfg["active_text_prefix"]["sparse_text_tokens"],
+        )
+    return wall, stats, metadata
+
+
+def flux_idle(out, model, uuid, cases, side):
+    from h2_runtime.flux_native import native_worker, run_native
+    from h2_runtime.controls import protocol
+
+    def prewarm(engine, ticket, response_returned_ns):
+        responses = engine.collective_rpc(
+            method="track_a_post_response_prewarm", timeout=60, args=(ticket, response_returned_ns), stage_ids=[0],
+        )
+        result = responses[0][0]
+        if result["ticket"] != ticket or result["response_returned_ns"] != response_returned_ns:
+            raise ValueError("prewarm ticket failed to bind to its response")
+        return {**result, "rpc_reply_received_ns": time.perf_counter_ns()}
+
+    with native_worker(model, gpu_uuid=uuid, route=True, session="idle_prewarm",
+                       source_root=ROOT / "source", encoder_residency="resident") as worker:
+        destination = out / "idle_prewarm" / str(side)
+        destination.mkdir(parents=True)
+        options = protocol.options("full", "")
+        options["sparseedit_collect_trace"] = False
+        results = []
+        prewarm_block_s = 0.0
+        for index, case in enumerate(cases):
+            image = destination / f"{index}.png"
+            result = run_native(worker, case["input_path"], case["instruction"], side, "sparseedit", options,
+                                output=image)
+            returned = time.perf_counter_ns()
+            row = dict(case_tag=case["case_tag"], request_wall_ms=result["request_wall_seconds"] * 1000,
+                       response_returned_ns=returned, prewarm_block_s=prewarm_block_s, png_sha256=sha(image))
+            metadata = result["runtime_metadata"]
+            session = metadata["track_a_session"]
+            ticket = session.get("post_response_prewarm_ticket")
+            prewarm_block_s = 0.0
+            if ticket and index + 1 < len(cases):
+                arrival = returned + 2_000_000_000
+                idle = prewarm(worker.omni.engine, ticket, returned)
+                reply = idle["rpc_reply_received_ns"]
+                prewarm_block_s = max(0, reply - arrival) / 1e9
+                row.update(next_arrival_ns=arrival, prewarm=idle, next_prewarm_block_s=prewarm_block_s)
+                remaining = arrival - time.perf_counter_ns()
+                if remaining > 0:
+                    time.sleep(remaining / 1e9)
+            results.append(row)
+        observations = [r["next_prewarm_block_s"] for r in results if "prewarm" in r]
+        summary = dict(status="PASS" if observations and max(observations) == 0 else "FAIL",
+                       resolution=side, idle_window_s=2, rows=results)
+        write(destination / "summary.json", summary)
+        return summary
+
+
+def flux(out, model, formal):
+    from h2_runtime.flux_native import load_bundle, native_worker, verify_model
+
+    root = ASSETS / "flux"
+    bundle = load_bundle(root)
+    cal, independent, test = (
+        frozen_cases(root, "calibration"), frozen_cases(ASSETS / "flux_independent6", "calibration"),
+        frozen_cases(root, "test"),
+    )
+    cohort(cal, independent, test)
+    write(out / "model.json", verify_model(model, bundle))
+    uuid = os.environ["CUDA_VISIBLE_DEVICES"]
+    plan = STAGES["H2"]
+    common = dict(gpu_uuid=uuid, profile=True, stage_memory=True, source_root=ROOT / "source",
+                  encoder_residency="resident")
+    rows = []
+    sessions = []
+    for side in plan["resolutions"]:
+        with native_worker(model, **common) as worker:
+            budgets = RATIOS if side in plan["online_resolutions"] else (.2,)
+            sets = [("cal3", ratio, cal, 1) for ratio in budgets]
+            if formal:
+                sets.append(("heldout", .2, test, 2))
+            for split, ratio, cases, reps in sets:
+                arms = plan["fixed_arms"] if ratio == .2 else ["sparseedit_pack", "sparseedit_pad64"]
+                for rep in range(reps):
+                    for case in second_order(cases, rep):
+                        tag = case["case_tag"]
+                        trace = root / "traces" / f"{tag}.json"
+                        if side != 768 or ratio != .2 or not trace.is_file():
+                            witness = out / "witness" / str(side) / f"k{round(ratio*100):02d}" / tag
+                            if not witness.exists():
+                                witness.mkdir(parents=True)
+                                run_flux_case(worker, witness, case, side, ratio, "trace_witness",
+                                              None, collect=True)
+                            trace = witness / "trace.json"
+                        for arm in second_order(arms, rep):
+                            target = cell(out, side, split, ratio, rep, tag, arm)
+                            wall, timing, _ = run_flux_case(worker, target, case, side, ratio, arm, trace)
+                            rows.append(record(target, case=case, side=side, split=split, ratio=ratio, rep=rep,
+                                               arm=arm, wall=wall, timing=timing, out=out))
+        if side in plan["online_resolutions"]:
+            with native_worker(model, paper_budget=True, paper_joint=True, **common) as worker:
+                online_sets = [("online_cal3", cal, 1)]
+                if formal:
+                    online_sets.append(("online_heldout", test, 2))
+                for split, cases, reps in online_sets:
+                    for rep in range(reps):
+                        for case in second_order(cases, rep):
+                            for arm in second_order(plan["online_arms"], rep):
+                                target = cell(out, side, split, .2, rep, case["case_tag"], arm)
+                                wall, timing, _ = run_flux_case(worker, target, case, side, .2, arm, None)
+                                rows.append(record(target, case=case, side=side, split=split, ratio=.2,
+                                                   rep=rep, arm=arm, wall=wall, timing=timing, out=out))
+            for arm in ("online_pack", "online_pad64"):
+                with native_worker(model, paper_budget=True, paper_joint=True, **common) as worker:
+                    requests = []
+                    for rep in range(4):
+                        target = out / "sessions" / str(side) / arm / f"request{rep}"
+                        target.mkdir(parents=True)
+                        wall, timing, _ = run_flux_case(worker, target, cal[0], side, .2, arm, None)
+                        requests.append({"request_wall_ms": wall, "png_sha256": sha(target / "output.png"), **timing})
+                    cold, *hot = requests
+                    if not cold["capture_trials"] or any(row["capture_trials"] for row in hot):
+                        raise ValueError("FLUX session did not observe one cold capture followed by hot reuse")
+                    if len({row["png_sha256"] for row in requests}) != 1:
+                        raise ValueError("FLUX graph reuse changed a same-seed output")
+                    sessions.append(dict(model="flux", resolution=side, arm=arm, case_tag=cal[0]["case_tag"],
+                                         cold_request_wall_ms=cold["request_wall_ms"],
+                                         steady_request_wall_ms=mean(row["request_wall_ms"] for row in hot),
+                                         capture_ms=cold["capture_wall_ms"], requests=requests))
+            with native_worker(model, paper_budget=True, **common) as worker:
+                for split, cases, reps in online_sets:
+                    for rep in range(reps):
+                        for case in second_order(cases, rep):
+                            target = cell(out, side, split, .2, rep, case["case_tag"], "online_serial")
+                            wall, timing, _ = run_flux_case(worker, target, case, side, .2, "online_serial", None)
+                            rows.append(record(target, case=case, side=side, split=split, ratio=.2, rep=rep,
+                                               arm="online_serial", wall=wall, timing=timing, out=out))
+    write(out / "sessions.json", sessions)
+    write(out / "requests.json", rows)
+    idle = [flux_idle(out, model, uuid, cal, side) for side in plan["idle_prewarm_resolutions"]]
+    if any(row["status"] != "PASS" for row in idle):
+        return "FAIL"
+    return "PASS"
+
+
+def longcat(out, model, formal):
+    import torch
+    from PIL import Image
+    from h3_runtime import longcat as base
+    from vllm_omni.diffusion.models.longcat_image.sparseedit_pipeline import LongCatSparseDenoiser
+    from vllm_omni.diffusion.models.longcat_image.sparseedit_runtime import LongCatSparseEditConfig
+
+    root = ASSETS / "longcat"
+    contract, cal = base.frozen_cases(root, "cal3")
+    _, test = base.frozen_cases(root, "formal")
+    if len(cal) != 3 or len(test) != 48 or len({row["source_pixel_sha256"] for row in cal + test}) != 51:
+        raise ValueError("LongCat requires disjoint three-source calibration and 48-source holdout")
+    write(out / "model.json", base.verify_model(model, contract))
+    write(out / "environment.json", base.verify_environment(contract))
+    rows = []
+    sets = [("cal3", cal, 1), ("online_cal3", cal, 1)]
+    if formal:
+        sets.extend([("heldout", test, 2), ("online_heldout", test, 2)])
+    with base.open_model(torch, model, contract) as (pipeline, resident):
+        write(out / "placement.json", resident)
+        for split, cases, reps in sets:
+            online = split.startswith("online")
+            arms = STAGES["H3"]["online_arms" if online else "fixed_arms"]
+            for rep in range(reps):
+                for case in second_order(cases, rep):
+                    fixed = None
+                    digests = set()
+                    for arm in arms:
+                        target = cell(out, 1024, split, .2, rep, case["case_tag"], arm)
+                        check_no_foreign_cuda_process()
+                        torch.cuda.reset_peak_memory_stats()
+                        if arm.startswith("dense"):
+                            image, wall, _, timing = base.request(torch, pipeline, case, arm)
+                            image.save(target / "output.png")
+                        else:
+                            denoiser = LongCatSparseDenoiser(
+                                pipeline, LongCatSparseEditConfig(ratio=.2),
+                                mode="direct" if arm == "direct" else "ready",
+                                graph=arm in ("sparse_graph", "online_kb"), graph_fallback=False, online=online,
+                            )
+                            with Image.open(case["input_path"]) as image, torch.inference_mode():
+                                torch.cuda.synchronize()
+                                started = time.perf_counter()
+                                result = denoiser.run(
+                                    image=image.convert("RGB"), prompt=case["instruction"], negative_prompt="",
+                                    num_inference_steps=28, guidance_scale=3.5,
+                                    generator=torch.Generator(device="cuda").manual_seed(SEED), fixed_trace=fixed,
+                                )
+                                torch.cuda.synchronize()
+                                wall = time.perf_counter() - started
+                            result.output.images[0].save(target / "output.png")
+                            result.trace.save(target / "trace.json")
+                            write(target / "execution.json", result.metadata)
+                            actions = [step.action for step in result.trace.steps]
+                            verify_sparse(actions, result.metadata, 2 if denoiser.graph else 0)
+                            if fixed and not fixed_mask_identity(result.trace, fixed):
+                                raise ValueError("LongCat fixed trace changed")
+                            fixed = result.trace
+                            timing = native_stats(result.metadata, actions, event_values(result.metadata, actions),
+                                                  reuse_values=reuse_values(result.metadata, actions))
+                            digests.add(sha(target / "output.png"))
+                        timing.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                                      peak_reserved_bytes=torch.cuda.max_memory_reserved())
+                        check_no_foreign_cuda_process()
+                        rows.append(record(target, case=case, side=1024, split=split, ratio=.2, rep=rep,
+                                           arm=arm, wall=wall * 1000, timing=timing, out=out))
+                    if not online and len(digests) != 1:
+                        raise ValueError("paired LongCat sparse controls differ at the PNG level")
+    return rows
+
+
+def execute(args, out):
+    if args.stage == "H1":
+        write(out / "requests.json", qwen(out, args.model, args.mode == "formal"))
+    elif args.stage == "H2":
+        return flux(out, args.model, args.mode == "formal")
+    elif args.stage == "H3":
+        write(out / "requests.json", longcat(out, args.model, args.mode == "formal"))
+    else:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from score_h20_v5 import score_h4
+
+        verdict = score_h4(args.output, ROOT / "config/roofline_summary_v2.json")
+        write(out / "prediction.json", verdict)
+        return verdict["status"]
+    return "PASS"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=tuple(STAGES))
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--mode", required=True, choices=("cal3", "formal"))
+    args = parser.parse_args()
+    out = args.output / args.stage
+    out.mkdir()
+    receipt = dict(phase=args.stage, status="FAILED", declared_scope=STAGES[args.stage],
+                   started_utc=datetime.now(timezone.utc).isoformat(),
+                   gpu_uuid=os.environ["CUDA_VISIBLE_DEVICES"],
+                   package_manifest_sha256=sha(ROOT / "package_manifest.json"))
+    begin = time.perf_counter()
+    try:
+        receipt["status"] = execute(args, out)
+    except Exception:
+        receipt["traceback"] = traceback.format_exc()
+        print(receipt["traceback"], file=sys.stderr)
+    if args.stage != "H4" and not (out / "requests.json").is_file():
+        write(out / "requests.json", [read(path) for path in sorted(out.glob("[0-9]*/**/record.json"))])
+    (out / "review.md").write_text(
+        f"# Stage {args.stage}\n\nStatus `{receipt['status']}`. "
+        "The completion receipt binds the device and every output artifact.\n"
+    )
+    receipt.update(finished_utc=datetime.now(timezone.utc).isoformat(),
+                   synchronized_wall_seconds=time.perf_counter() - begin, output_sha256=hashes(out))
+    write(out / "completion.json", receipt)
+    return 0 if receipt["status"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
