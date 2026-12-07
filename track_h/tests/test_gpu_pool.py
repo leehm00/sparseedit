@@ -45,8 +45,6 @@ def test_gpu_pool_plan_lists_model_resolution_jobs():
         ("H7", "teacache-toca-768"),
         ("H7", "ras-regione-768"),
         ("H7", "routing-768"),
-        ("H7", "selector-768"),
-        ("H7", "selector-1024"),
     }
 
     with_ncu = json.loads(subprocess.check_output(

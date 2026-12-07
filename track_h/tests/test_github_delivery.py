@@ -859,3 +859,56 @@ def test_h6_and_h7_lazy_import_hygiene():
     )
     output = subprocess.check_output([sys.executable, "-c", script], text=True)
     assert json.loads(output) == {"numpy": False, "scipy": False, "torch": False}
+
+
+def test_slimmed_option1_schedule_and_h4_single_rep_compatibility():
+    import h7_baselines
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import score_h20_v5
+
+    assert h7_baselines.H7_SHARDS == ("teacache-toca-768", "ras-regione-768", "routing-768")
+    cal = [{"source_pixel_sha256": f"cal{i}", "case_tag": f"c{i}"} for i in range(3)]
+    ind = [{"source_pixel_sha256": f"ind{i}", "case_tag": f"i{i}"} for i in range(6)]
+    test = [{"source_pixel_sha256": f"test{i}", "case_tag": f"t{i}"} for i in range(48)]
+    cal_splits = h7_baselines._eval_splits(cal, ind, test, False)
+    formal_splits = h7_baselines._eval_splits(cal, ind, test, True)
+    assert [(name, len(grp)) for name, grp in cal_splits] == [("cal3", 3)]
+    assert [(name, len(grp)) for name, grp in formal_splits] == [("cal3", 3), ("independent", 6)]
+
+    # Verify H4 score_h20_v5 accepts 48-source x 1-rep online_heldout matrix cleanly.
+    gpu = {"gpu_uuid": "GPU-calibration"}
+    cal_rows = [
+        dict(
+            **gpu,
+            source_id=f"cal{i}",
+            ratio=budget / 100,
+            budget_pct=budget,
+            sparse_ms=100 + budget,
+            dense_ms=250,
+            outside_ms=150,
+            reuse_ms=1,
+            capture_dispatch_ms=0,
+        )
+        for budget in (10, 20, 35)
+        for i in range(3)
+    ]
+    holdout_1rep = [
+        dict(
+            **gpu,
+            source_id=f"test{i}",
+            ratio=0.2,
+            wall_ms=3967,
+            dense_steps=9,
+            sparse_steps=12,
+            reuse_steps=7,
+            graph_trial_steps=1,
+            repetition=0,
+        )
+        for i in range(48)
+    ]
+    result = score_h20_v5.predict_group(cal_rows, holdout_1rep)
+    assert result["status"] == "PASS"
+    assert result["validation"]["mape_pct"] == pytest.approx(0)

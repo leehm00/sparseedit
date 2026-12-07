@@ -27,8 +27,6 @@ H7_SHARDS = (
     "teacache-toca-768",
     "ras-regione-768",
     "routing-768",
-    "selector-768",
-    "selector-1024",
 )
 TEACACHE_THRESHOLDS = (0.10, 0.20, 0.30)
 TOCA_RATIOS = (0.05, 0.10, 0.20)
@@ -372,9 +370,10 @@ def _load_flux_cohort(out, model) -> tuple[list[dict], list[dict], list[dict]]:
 def _eval_splits(
     cal: list[dict], independent: list[dict], test: list[dict], formal: bool
 ) -> list[tuple[str, list[dict]]]:
+    del test
     if not formal:
         return [("cal3", cal)]
-    return [("cal3", cal), ("independent", independent), ("heldout", test)]
+    return [("cal3", cal), ("independent", independent)]
 
 
 def _run_external_arm(
@@ -427,24 +426,20 @@ def _run_external_arm(
 
 
 def run_teacache_toca(out, model, formal: bool) -> tuple[list[dict], dict]:
-    """Run dense reference, TeaCache (0.10/0.20/0.30), and ToCa (0.05/0.10/0.20) at 768px."""
+    """Run TeaCache (0.10/0.20/0.30) and ToCa (0.05/0.10/0.20) at 768px (H2-768 covers Dense)."""
     from h2_runtime.flux_native import native_worker, run_native
 
     cal, independent, test = _load_flux_cohort(out, model)
     common = _common_worker_kwargs()
     side = 768
     splits = _eval_splits(cal, independent, test, formal)
-    reps = (0, 1) if formal else (0,)
+    reps = (0,)
     rows: list[dict] = []
 
     with native_worker(model, **common) as worker:
         cal0 = cal[0]
-        warm_dir = out / "warmup" / "dense_toca"
+        warm_dir = out / "warmup" / "toca"
         warm_dir.mkdir(parents=True, exist_ok=True)
-        run_native(
-            worker, cal0["input_path"], cal0["instruction"], side, "dense",
-            {"sparseedit_return_metadata": True}, output=warm_dir / "dense.png",
-        )
         _, toca_warm_extras = toca_options(TOCA_RATIOS[0])
         run_native(
             worker, cal0["input_path"], cal0["instruction"], side, "toca",
@@ -452,12 +447,6 @@ def run_teacache_toca(out, model, formal: bool) -> tuple[list[dict], dict]:
         )
 
         for split, cases in splits:
-            rows.extend(
-                _run_external_arm(
-                    worker, out, side, split, cases, "dense", "dense",
-                    {"sparseedit_return_metadata": True}, ratio=1.0, reps=reps,
-                )
-            )
             for fresh in TOCA_RATIOS:
                 arm = f"toca_{int(round(fresh * 100)):03d}"
                 method, extras = toca_options(fresh)
@@ -504,7 +493,7 @@ def run_ras_regione(out, model, formal: bool) -> tuple[list[dict], dict]:
     common = _common_worker_kwargs()
     side = 768
     splits = _eval_splits(cal, independent, test, formal)
-    reps = (0, 1) if formal else (0,)
+    reps = (0,)
     rows: list[dict] = []
 
     with native_worker(model, **common) as worker:
@@ -555,7 +544,7 @@ def run_routing_768(out, model, formal: bool) -> tuple[list[dict], dict]:
     common = _common_worker_kwargs()
     side = 768
     splits = _eval_splits(cal, independent, test, formal)
-    reps = (0, 1) if formal else (0,)
+    reps = (0,)
     rows: list[dict] = []
     routed_choices: dict[str, int] = {}
 
@@ -758,10 +747,8 @@ def execute_h7(shard: str, out, model, formal: bool) -> str:
         rows, summary = run_ras_regione(out, model, formal)
     elif shard == "routing-768":
         rows, summary = run_routing_768(out, model, formal)
-    elif shard == "selector-768":
-        rows, summary = run_selector(out, model, 768, formal)
     else:
-        rows, summary = run_selector(out, model, 1024, formal)
+        raise ValueError(f"unsupported H7 shard: {shard}")
     check_no_foreign_cuda_process()
     write(out / "requests.json", rows)
     write(out / "summary.json", summary)

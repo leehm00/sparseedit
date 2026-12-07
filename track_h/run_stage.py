@@ -351,7 +351,7 @@ def qwen(out, model, formal, resolutions):
     sets = [("cal3", ratio, cal, 1) for ratio in RATIOS]
     sets.append(("online_cal3", .2, cal, 1))
     if formal:
-        sets.extend([("heldout", .2, test, 2), ("online_heldout", .2, test, 2)])
+        sets.extend([("fixed_indep6", .2, independent, 1), ("online_heldout", .2, test, 1)])
     for side in resolutions:
       with torch.inference_mode(), patch(module, "calculate_dimensions",
                                           lambda original: lambda _area, ratio: original(side * side, ratio)):
@@ -711,7 +711,7 @@ def flux(out, model, formal, resolutions):
             budgets = RATIOS if side in plan["online_resolutions"] else (.2,)
             sets = [("cal3", ratio, cal, 1) for ratio in budgets]
             if formal:
-                sets.append(("heldout", .2, test, 2))
+                sets.append(("fixed_indep6", .2, independent, 1))
             for split, ratio, cases, reps in sets:
                 if split == "cal3" and ratio != .2:
                     arms = ["direct", "sparseedit_pack", "sparseedit_pad64"]
@@ -748,7 +748,7 @@ def flux(out, model, formal, resolutions):
             with native_worker(model, paper_budget=True, paper_joint=True, **common) as worker:
                 online_sets = [("online_cal3", cal, 1)]
                 if formal:
-                    online_sets.append(("online_heldout", test, 2))
+                    online_sets.append(("online_heldout", test, 1))
                 for split, cases, reps in online_sets:
                     for rep in range(reps):
                         for case in second_order(cases, rep):
@@ -814,8 +814,8 @@ def longcat(out, model, formal):
     ]
     if formal:
         sets.extend([
-            ("heldout", .2, test, 2, STAGES["H3"]["fixed_arms"]),
-            ("online_heldout", .2, test, 2, STAGES["H3"]["online_arms"]),
+            ("fixed_speed6", .2, test[:6], 1, STAGES["H3"]["fixed_arms"]),
+            ("online_heldout", .2, test, 1, STAGES["H3"]["online_arms"]),
         ])
     with base.open_model(torch, model, contract) as (pipeline, resident):
         write(out / "placement.json", resident)

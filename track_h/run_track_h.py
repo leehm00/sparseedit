@@ -53,13 +53,11 @@ STAGES = {
                {"key": "flux-768", "model": "flux", "resolution": 768},
                {"key": "flux-1024", "model": "flux", "resolution": 1024},
            ]},
-    "H7": {"model": "flux", "resolutions": [768, 1024],
+    "H7": {"model": "flux", "resolutions": [768],
            "shards": [
                {"key": "teacache-toca-768", "model": "flux", "resolution": 768},
                {"key": "ras-regione-768", "model": "flux", "resolution": 768},
                {"key": "routing-768", "model": "flux", "resolution": 768},
-               {"key": "selector-768", "model": "flux", "resolution": 768},
-               {"key": "selector-1024", "model": "flux", "resolution": 1024},
            ]},
 }
 DEFAULT_MODELS = {
