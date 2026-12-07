@@ -502,7 +502,7 @@ def test_qwen_session_output_check_enforces_hot_bit_exact_and_1lsb_cold_bound(tm
         run_stage._verify_qwen_session_outputs(root, observed)
 
 
-def test_failure_excerpt_skips_resource_tracker_warning_noise(tmp_path):
+def test_failure_excerpt_skips_resource_tracker_warning_noise(tmp_path, monkeypatch):
     log_path = tmp_path / "H2-768.log"
     log_path.write_text(
         "Traceback (most recent call last):\n"
@@ -520,7 +520,13 @@ def test_failure_excerpt_skips_resource_tracker_warning_noise(tmp_path):
         {"traceback": "Traceback (most recent call last):\nValueError: boom\n"},
     )
     assert tb_summary == "ValueError: boom"
-    assert run_track_h._stage_env(tmp_path, "GPU-abc")["TOKENIZERS_PARALLELISM"] == "false"
+    monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
+    env = run_track_h._stage_env(tmp_path, "GPU-abc")
+    assert env["TOKENIZERS_PARALLELISM"] == "false"
+    assert env["PYTHONFAULTHANDLER"] == "1"
+    assert env["OPENBLAS_NUM_THREADS"] == "1"
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "4")
+    assert run_track_h._stage_env(tmp_path, "GPU-abc")["OPENBLAS_NUM_THREADS"] == "4"
 
 
 def test_h20_qwen_denoiser_session_bind_and_release_cleanup(monkeypatch):
@@ -676,7 +682,7 @@ def test_qwen_online_serial_and_trajectory_modules_importable():
     assert qwen_trajectory.policy_trace_equal(a, b) is False
 
 
-def test_h7_connectivity_and_routing_helpers(monkeypatch):
+def test_h7_connectivity_and_routing_helpers():
     import base64
     import numpy as np
     import h7_baselines
@@ -692,17 +698,17 @@ def test_h7_connectivity_and_routing_helpers(monkeypatch):
     )
     # 4-connected components: {(0,0),(0,1),(1,1)}, {(1,3)}, {(2,2)}, {(3,0)} -> 4 components.
     assert h7_baselines.count_connected_components_2d(mask) == 4
-    orig_import = __import__
-
-    def no_scipy(name, *args, **kwargs):
-        if name == "scipy":
-            raise ImportError("no scipy")
-        return orig_import(name, *args, **kwargs)
-
-    with monkeypatch.context() as m:
-        m.setattr("builtins.__import__", no_scipy)
-        assert h7_baselines.count_connected_components_2d(mask) == 4
-        assert h7_baselines.count_connected_components_2d(np.zeros((4, 4), dtype=bool)) == 0
+    assert h7_baselines.count_connected_components_2d(np.zeros((4, 4), dtype=bool)) == 0
+    try:
+        from scipy import ndimage  # type: ignore
+    except ImportError:
+        ndimage = None
+    if ndimage is not None:
+        rng = np.random.default_rng(110)
+        structure = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int32)
+        for _ in range(10):
+            sample = rng.random((16, 16)) < 0.25
+            assert h7_baselines.count_connected_components_2d(sample) == int(ndimage.label(sample, structure=structure)[1])
 
     # Bit-packed MSB decode matches protocol.py bitorder and indices decode.
     packed = bytes([0b11000100, 0b00001000])
@@ -839,3 +845,17 @@ def test_qwen_sparse_preserves_shared_graph_pool_metadata_until_run_returns(tmp_
         saved = json.loads((case_dir / "execution.json").read_text())
         assert saved["shared_graph_pool"] is expected_pool
     assert len(empty_calls) >= 4
+
+
+def test_h6_and_h7_lazy_import_hygiene():
+    import subprocess
+
+    track_dir = str(Path(__file__).resolve().parents[1])
+    script = (
+        "import json, sys\n"
+        f"sys.path.insert(0, {track_dir!r})\n"
+        "import h6_ablations, h7_baselines\n"
+        "print(json.dumps({m: (m in sys.modules) for m in ('numpy', 'scipy', 'torch')}))\n"
+    )
+    output = subprocess.check_output([sys.executable, "-c", script], text=True)
+    assert json.loads(output) == {"numpy": False, "scipy": False, "torch": False}

@@ -176,7 +176,9 @@ def _stage_env(assets, cuda_visible):
         "PYTHONPATH": str(ROOT / "source"),
         "SPARSEEDIT_H20_ASSETS": str(assets),
         "TOKENIZERS_PARALLELISM": "false",
+        "PYTHONFAULTHANDLER": "1",
     }
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
     env.pop("MASTER_PORT", None)
     return env
 

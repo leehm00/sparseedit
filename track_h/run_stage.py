@@ -4,6 +4,7 @@
 import argparse
 import atexit
 from datetime import datetime, timezone
+import faulthandler
 import gc
 import importlib
 import json
@@ -941,6 +942,7 @@ def execute(args, out):
 def main():
     from h20 import patch_multiprocess_resource_tracker
 
+    faulthandler.enable(all_threads=True)
     atexit.register(patch_multiprocess_resource_tracker)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=(*STAGES, "H5"))

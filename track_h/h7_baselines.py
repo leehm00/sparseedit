@@ -7,10 +7,8 @@ import base64
 import hashlib
 import os
 from statistics import mean
+from typing import Any
 
-import numpy as np
-
-from h2_runtime.flux_native import load_bundle, native_worker, run_native, verify_model
 from run_stage import (
     ASSETS,
     SEED,
@@ -85,21 +83,15 @@ def deterministic_assignment(
     }
 
 
-def count_connected_components_2d(mask: np.ndarray) -> int:
+def count_connected_components_2d(mask: Any) -> int:
     """Count 4-neighbor connected components in a 2D boolean mask."""
+    import numpy as np
+
     arr = np.asarray(mask, dtype=bool)
     if arr.ndim != 2:
         raise ValueError(f"expected 2D mask, got shape={arr.shape}")
     if not np.any(arr):
         return 0
-    try:
-        from scipy import ndimage  # type: ignore
-
-        structure = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int32)
-        _, num_features = ndimage.label(arr, structure=structure)
-        return int(num_features)
-    except ImportError:
-        pass
 
     height, width = arr.shape
     visited = np.zeros_like(arr, dtype=bool)
@@ -120,8 +112,10 @@ def count_connected_components_2d(mask: np.ndarray) -> int:
     return components
 
 
-def decode_active_mask_2d(step: dict, grid_height: int, grid_width: int) -> np.ndarray:
+def decode_active_mask_2d(step: dict, grid_height: int, grid_width: int) -> Any:
     """Decode a step record's sparse active token mask into a (grid_height, grid_width) bool array."""
+    import numpy as np
+
     count = grid_height * grid_width
     if step.get("active_mask_b64"):
         packed = base64.b64decode(step["active_mask_b64"], validate=True)
@@ -148,6 +142,8 @@ def decode_active_mask_2d(step: dict, grid_height: int, grid_width: int) -> np.n
 
 def compute_connectivity_summary(observations: list[dict]) -> dict:
     """Compute per-(selector, budget_pct, step) quartiles/IQR and per-selector overall stats."""
+    import numpy as np
+
     by_step: dict[tuple[str, int, int], list[int]] = {}
     by_policy: dict[tuple[str, int], list[int]] = {}
     for row in observations:
@@ -361,6 +357,8 @@ def _common_worker_kwargs() -> dict:
 
 
 def _load_flux_cohort(out, model) -> tuple[list[dict], list[dict], list[dict]]:
+    from h2_runtime.flux_native import load_bundle, verify_model
+
     root = ASSETS / "flux"
     bundle = load_bundle(root)
     cal = frozen_cases(root, "calibration")
@@ -392,6 +390,8 @@ def _run_external_arm(
     ratio: float,
     reps: tuple[int, ...],
 ) -> list[dict]:
+    from h2_runtime.flux_native import run_native
+
     rows = []
     for rep in reps:
         for case in second_order(cases, rep):
@@ -428,6 +428,8 @@ def _run_external_arm(
 
 def run_teacache_toca(out, model, formal: bool) -> tuple[list[dict], dict]:
     """Run dense reference, TeaCache (0.10/0.20/0.30), and ToCa (0.05/0.10/0.20) at 768px."""
+    from h2_runtime.flux_native import native_worker, run_native
+
     cal, independent, test = _load_flux_cohort(out, model)
     common = _common_worker_kwargs()
     side = 768
@@ -496,6 +498,8 @@ def run_teacache_toca(out, model, formal: bool) -> tuple[list[dict], dict]:
 
 def run_ras_regione(out, model, formal: bool) -> tuple[list[dict], dict]:
     """Run matched true-CFG RAS (0.125/0.25/0.50) and RegionE (0.02/0.04/0.08) ports at 768px."""
+    from h2_runtime.flux_native import native_worker, run_native
+
     cal, independent, test = _load_flux_cohort(out, model)
     common = _common_worker_kwargs()
     side = 768
@@ -545,6 +549,8 @@ def run_ras_regione(out, model, formal: bool) -> tuple[list[dict], dict]:
 
 def run_routing_768(out, model, formal: bool) -> tuple[list[dict], dict]:
     """Run K-only vs Joint K+B routing vs fixed-budget/deterministic controls at 768px."""
+    from h2_runtime.flux_native import native_worker
+
     cal, independent, test = _load_flux_cohort(out, model)
     common = _common_worker_kwargs()
     side = 768
@@ -664,6 +670,8 @@ def run_routing_768(out, model, formal: bool) -> tuple[list[dict], dict]:
 
 def run_selector(out, model, side: int, formal: bool) -> tuple[list[dict], dict]:
     """Run closed-loop online selector ablations and compute 4-connected component curves."""
+    from h2_runtime.flux_native import native_worker
+
     cal, independent, test = _load_flux_cohort(out, model)
     common = _common_worker_kwargs()
     splits = _eval_splits(cal, independent, test, formal)
