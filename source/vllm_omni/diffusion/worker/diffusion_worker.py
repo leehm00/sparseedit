@@ -823,6 +823,7 @@ class WorkerProc:
         # This supports DP multi-concurrency where all ranks reply independently.
         self.result_mq = MessageQueue(n_reader=1, n_local_reader=1, local_reader_ranks=[0])
         self.result_mq_handle = self.result_mq.export_handle()
+        self._result_mq_lock = threading.Lock()
         logger.info(f"Worker {gpu_id} created result MessageQueue")
 
         assert od_config.master_port is not None
@@ -865,25 +866,36 @@ class WorkerProc:
         )
         return wrapper
 
+    def _enqueue_result(self, payload: Any) -> None:
+        """Serialize result_mq writes across the main worker and async output threads."""
+        if self.result_mq is None:
+            return
+        lock = getattr(self, "_result_mq_lock", None)
+        if lock is None:
+            self.result_mq.enqueue(payload)
+            return
+        with lock:
+            self.result_mq.enqueue(payload)
+
     def _return_result(self, output: Any, rpc_id: str | None = None) -> None:
         """Reply to client, only on rank 0."""
         if self.result_mq is None:
             return
         if isinstance(output, OmniACK):
-            self.result_mq.enqueue(output)
+            self._enqueue_result(output)
             return
 
         # Async path: enqueue compute_done immediately, bg thread does D2H+SHM.
         if not self.od_config.step_execution and isinstance(output, (DiffusionOutput, BatchRunnerOutput)):
             async_output_id = WorkerProc._generate_async_output_id()
             gpu_event = current_omni_platform.record_device_event()
-            self._async_output_queue.put((output, async_output_id, gpu_event))
             msg = AsyncDiffusionOutput(
                 kind=AsyncOutputKind.COMPUTE_DONE,
                 rpc_id=rpc_id,
                 async_output_id=async_output_id,
             )
-            self.result_mq.enqueue(msg)
+            self._enqueue_result(msg)
+            self._async_output_queue.put((output, async_output_id, gpu_event))
             return
 
         # Sync path (original, or async fallback).
@@ -892,7 +904,7 @@ class WorkerProc:
         except Exception as e:
             if hasattr(output, "output"):
                 logger.warning("SHM pack failed for model output: %s", e)
-        self.result_mq.enqueue(output)
+        self._enqueue_result(output)
 
     def _async_output_loop(self):
         """Background thread: D2H + SHM packing for async diffusion output.
@@ -912,7 +924,7 @@ class WorkerProc:
                 pack_diffusion_output_shm(output, d2h_stream=d2h_stream)
                 d2h_stream.synchronize()
 
-                self.result_mq.enqueue(
+                self._enqueue_result(
                     AsyncDiffusionOutput(
                         kind=AsyncOutputKind.OUTPUT_READY,
                         async_output_id=async_output_id,
@@ -924,7 +936,7 @@ class WorkerProc:
                     "Async output packing failed for id '%s'; sending error",
                     async_output_id,
                 )
-                self.result_mq.enqueue(
+                self._enqueue_result(
                     AsyncDiffusionOutput(
                         kind=AsyncOutputKind.OUTPUT_READY,
                         async_output_id=async_output_id,
@@ -1082,7 +1094,7 @@ class WorkerProc:
                         if rpc_id is not None:
                             # Async RPC: must complete the executor's pending
                             # future so collective_rpc() doesn't hang.
-                            self.result_mq.enqueue(
+                            self._enqueue_result(
                                 AsyncDiffusionOutput(
                                     kind=AsyncOutputKind.RPC_RESULT,
                                     rpc_id=rpc_id,

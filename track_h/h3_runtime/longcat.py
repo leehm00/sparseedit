@@ -15,6 +15,15 @@ from .contracts import artifact, file_sha, read
 
 COHORT_SHA256 = "d69ed0abb3a2216e5c17373932529ad56db8a9a3210db11c354c718db2dc9207"
 
+_LEGACY_TOKENIZER_FILES = frozenset(
+    {
+        "text_processor/vocab.json",
+        "text_processor/merges.txt",
+        "tokenizer/vocab.json",
+        "tokenizer/merges.txt",
+    }
+)
+
 
 def _version_tuple(text):
     parts = []
@@ -47,6 +56,34 @@ def verify_model(model, cohort):
             continue
         if rel.startswith(("text_processor/", "tokenizer/")):
             if not target.is_file() or target.stat().st_size == 0:
+                if rel in _LEGACY_TOKENIZER_FILES:
+                    fast_tok = target.parent / "tokenizer.json"
+                    fast_ok = False
+                    if fast_tok.is_file() and fast_tok.stat().st_size > 0:
+                        try:
+                            json.loads(fast_tok.read_text(encoding="utf-8"))
+                            fast_ok = True
+                        except (OSError, UnicodeError, json.JSONDecodeError):
+                            fast_ok = False
+                    if not fast_ok:
+                        raise ValueError(
+                            f"LongCat tokenizer file missing or empty (and sibling tokenizer.json is invalid): {name}"
+                        )
+                    status = "empty" if target.is_file() else "missing"
+                    actual = file_sha(target) if target.is_file() else "missing"
+                    observed_files[name] = actual
+                    tokenizer_mismatches[name] = {
+                        "expected": digest,
+                        "actual": actual,
+                        "status": status,
+                    }
+                    print(
+                        f"[H3] Note: LongCat legacy tokenizer file {name} is {status}; "
+                        "sibling tokenizer.json is valid",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
                 raise ValueError(f"LongCat tokenizer file missing or empty: {name}")
             if rel.endswith(".json"):
                 try:

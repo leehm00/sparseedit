@@ -2,7 +2,10 @@
 import hashlib
 from io import BytesIO
 import json
+from pathlib import Path
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -189,6 +192,9 @@ def test_model_verifiers_accept_huggingface_layout_without_configuration_json(tm
     lc_w_sha = write_file_sha(
         longcat_dir / "transformer/diffusion_pytorch_model.safetensors", b"weights"
     )
+    lc_tok_sha = write_file_sha(
+        longcat_dir / "text_processor/tokenizer.json", b'{"version":"1.0"}'
+    )
     write_file_sha(longcat_dir / "text_processor/vocab.json", b'{"hello": 1}')
     cohort = {
         "model": {
@@ -198,6 +204,7 @@ def test_model_verifiers_accept_huggingface_layout_without_configuration_json(tm
                 "config.json": "1" * 64,
                 "model_index.json": lc_idx_sha,
                 "text_processor/vocab.json": "2" * 64,
+                "text_processor/tokenizer.json": lc_tok_sha,
                 "transformer/config.json": lc_tr_sha,
                 "transformer/diffusion_pytorch_model.safetensors": lc_w_sha,
             },
@@ -205,6 +212,23 @@ def test_model_verifiers_accept_huggingface_layout_without_configuration_json(tm
     }
     verified_lc = longcat.verify_model(longcat_dir, cohort)
     assert verified_lc["tokenizer_digest_differences"]["text_processor/vocab.json"]["expected"] == "2" * 64
+
+    # Empty legacy BPE vocab.json is allowed when sibling tokenizer.json is valid.
+    (longcat_dir / "text_processor/vocab.json").write_bytes(b"")
+    verified_empty = longcat.verify_model(longcat_dir, cohort)
+    assert verified_empty["tokenizer_digest_differences"]["text_processor/vocab.json"]["status"] == "empty"
+
+    # Missing legacy BPE vocab.json is allowed when sibling tokenizer.json is valid.
+    (longcat_dir / "text_processor/vocab.json").unlink()
+    verified_missing = longcat.verify_model(longcat_dir, cohort)
+    assert verified_missing["tokenizer_digest_differences"]["text_processor/vocab.json"]["status"] == "missing"
+
+    # Missing/empty vocab.json fails when sibling tokenizer.json is missing.
+    (longcat_dir / "text_processor/tokenizer.json").unlink()
+    with pytest.raises(ValueError, match="sibling tokenizer.json is invalid"):
+        longcat.verify_model(longcat_dir, cohort)
+    (longcat_dir / "text_processor/tokenizer.json").write_bytes(b'{"version":"1.0"}')
+
     (longcat_dir / "text_processor/vocab.json").write_bytes(
         b"version https://git-lfs.github.com/spec/v1\n"
     )
@@ -282,3 +306,69 @@ def test_transformers_5x_compatibility_for_qwen_and_longcat(tmp_path, monkeypatc
     src_file.write_bytes(b"modified")
     with pytest.raises(ValueError, match="LongCat environment"):
         longcat.verify_environment(cohort)
+
+
+def test_diffusion_worker_result_mq_lock_and_async_timeout(monkeypatch):
+    source_dir = str(Path(__file__).resolve().parents[2] / "source")
+    if source_dir not in sys.path:
+        sys.path.insert(0, source_dir)
+
+    from vllm_omni.diffusion import diffusion_engine as de
+    from vllm_omni.diffusion.data import AsyncOutputKind, DiffusionOutput
+    from vllm_omni.diffusion.worker import diffusion_worker as dw
+
+    assert de._ASYNC_OUTPUT_TIMEOUT >= 300.0
+
+    proc = object.__new__(dw.WorkerProc)
+    proc.od_config = types.SimpleNamespace(step_execution=False)
+    proc._result_mq_lock = threading.Lock()
+
+    events = []
+
+    class FakeResultMQ:
+        def enqueue(self, payload):
+            events.append(("mq", payload.kind, payload.async_output_id))
+
+    class OrderCheckingQueue:
+        def put(self, item):
+            assert events == [("mq", AsyncOutputKind.COMPUTE_DONE, item[1])]
+            events.append(("queue", item[1]))
+
+    proc.result_mq = FakeResultMQ()
+    proc._async_output_queue = OrderCheckingQueue()
+    monkeypatch.setattr(dw.current_omni_platform, "record_device_event", lambda: None)
+
+    proc._return_result(DiffusionOutput(output=None), rpc_id="rpc-1")
+    assert [e[0] for e in events] == ["mq", "queue"]
+
+    probe = threading.Lock()
+    overlap = False
+    delivered = []
+
+    class ContentionCheckingMQ:
+        def enqueue(self, payload):
+            nonlocal overlap
+            if not probe.acquire(blocking=False):
+                overlap = True
+                delivered.append(payload)
+                return
+            try:
+                time.sleep(0.005)
+                delivered.append(payload)
+            finally:
+                probe.release()
+
+    proc.result_mq = ContentionCheckingMQ()
+
+    def worker(worker_id):
+        for step in range(4):
+            proc._enqueue_result((worker_id, step))
+
+    threads = [threading.Thread(target=worker, args=(idx,)) for idx in range(6)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert not overlap
+    assert len(delivered) == 24
