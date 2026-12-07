@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 from time import perf_counter
@@ -162,13 +163,26 @@ def _stage_env(assets, cuda_visible):
     return env
 
 
-def _failure_excerpt(log_path, completion_data=None, max_lines=25):
+def _pick_gpu_port(gpu_index):
+    base = 29500 + (int(gpu_index) % 16) * 100
+    for port in range(base, base + 100):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+    return base
+
+
+def _failure_excerpt(log_path, completion_data=None, max_lines=45):
     text = ""
-    tb = (completion_data or {}).get("traceback")
-    if isinstance(tb, str) and tb.strip():
-        text = tb
-    elif log_path.is_file():
+    if log_path.is_file():
         text = log_path.read_text(encoding="utf-8", errors="replace")
+    if not text.strip():
+        tb = (completion_data or {}).get("traceback")
+        if isinstance(tb, str) and tb.strip():
+            text = tb
     if not text.strip():
         reason = (completion_data or {}).get("reason")
         if isinstance(reason, str) and reason.strip():
@@ -337,6 +351,7 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
                 **_stage_env(assets, device["uuid"]),
                 "SPARSEEDIT_GPU_INDEX": key,
                 "SPARSEEDIT_SINGLE_REQUEST": "1",
+                "MASTER_PORT": str(_pick_gpu_port(device["index"])),
             }
             with (out / f"{job['name']}.log").open("x") as log:
                 process = subprocess.Popen(

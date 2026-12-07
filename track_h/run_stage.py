@@ -83,12 +83,19 @@ def step_stats(actions, values, *, capture_steps=(), reuse_values=()):
     if len(computed) != len(values):
         raise ValueError("CUDA event count differs from the executed forwards")
     full = [value for action, value in zip(computed, values) if action == "full"]
-    sparse = [value for step, value in zip((i for i, action in enumerate(actions) if action != "reuse"), values)
-              if actions[step] == "sparse" and step not in capture_steps]
+    all_sparse = [
+        (step, value)
+        for step, value in zip((i for i, action in enumerate(actions) if action != "reuse"), values)
+        if actions[step] == "sparse"
+    ]
+    steady_sparse = [value for step, value in all_sparse if step not in capture_steps]
     if not full:
         raise ValueError("request omitted full denoising steps")
-    return dict(full_steps=len(full), sparse_steps=len(sparse), reuse_steps=actions.count("reuse"),
-                dense_step_ms=mean(full), sparse_step_ms=mean(sparse) if sparse else None,
+    return dict(full_steps=len(full), sparse_steps=len(all_sparse), reuse_steps=actions.count("reuse"),
+                dense_step_ms=mean(full),
+                sparse_step_ms=mean(steady_sparse) if steady_sparse else (
+                    mean(value for _, value in all_sparse) if all_sparse else None
+                ),
                 reuse_step_ms=mean(reuse_values) if reuse_values else 0,
                 computed_forward_ms=sum(values))
 
@@ -493,7 +500,10 @@ def run_flux_case(worker, target, case, side, ratio, arm, trace, *, collect=Fals
     if arm in FLUX_CAP:
         graph = cfg["graph"]
         if graph["cfg_execution"] != "batched" or graph["total_replays"] != stats["sparse_steps"]:
-            raise ValueError("FLUX Joint-CFG graph scope differs")
+            raise ValueError(
+                f"FLUX Joint-CFG graph scope differs: cfg={graph['cfg_execution']!r}, "
+                f"total_replays={graph['total_replays']}, sparse_steps={stats['sparse_steps']}"
+            )
         if not cfg["single_stream_pack_projection"]:
             raise ValueError("FLUX graph did not use pack_projection")
         if cfg["cfg_execution_plan"]["kv_allocation"] != "shared_B2_base_with_disjoint_serial_views":

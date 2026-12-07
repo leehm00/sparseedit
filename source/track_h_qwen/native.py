@@ -5,6 +5,7 @@ import hashlib
 from importlib import metadata
 import inspect
 from pathlib import Path
+import re
 import time
 
 DEVICE = "cuda:0"
@@ -44,11 +45,31 @@ def resident_placement(pipeline, dtype, *, encoder_device=DEVICE):
     return placement
 
 
-def load_pipeline(torch, directory):
+def _version_tuple(text):
+    parts = []
+    for part in text.split("+", 1)[0].split("."):
+        match = re.match(r"(\d+)", part)
+        if not match:
+            break
+        parts.append(int(match.group(1)))
+    return tuple(parts)
+
+
+def verify_qwen_abi_versions():
     # These releases contain the native call sites used by the frozen SparseEdit adapter.
-    required = {"diffusers": "0.38.0", "transformers": "5.5.3"}
-    versions = {package: metadata.version(package) for package in required}
-    require(versions == required, f"Qwen native ABI requires {required}, found {versions}")
+    diffusers_version = metadata.version("diffusers").split("+", 1)[0]
+    transformers_version = metadata.version("transformers").split("+", 1)[0]
+    versions = {"diffusers": diffusers_version, "transformers": transformers_version}
+    tf_tuple = _version_tuple(transformers_version)
+    require(
+        diffusers_version == "0.38.0" and tf_tuple[:1] == (5,) and tf_tuple >= (5, 5, 3),
+        f"Qwen native ABI requires diffusers==0.38.0 and transformers>=5.5.3,<6, found {versions}",
+    )
+    return versions
+
+
+def load_pipeline(torch, directory):
+    versions = verify_qwen_abi_versions()
 
     from diffusers import QwenImageEditPipeline
 

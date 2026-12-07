@@ -203,7 +203,11 @@ if args.stage == "H4":
 
 uuid = os.environ["CUDA_VISIBLE_DEVICES"]
 assert os.environ["SPARSEEDIT_SINGLE_REQUEST"] == "1"
-assert "MASTER_PORT" not in os.environ
+gpu_idx = int(os.environ["SPARSEEDIT_GPU_INDEX"])
+master_port = int(os.environ["MASTER_PORT"])
+base = 29500 + (gpu_idx % 16) * 100
+assert master_port != 29500
+assert base <= master_port < base + 100
 with (LOCKS_DIR / f"gpu-{{uuid}}.lock").open("a") as lock:
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -412,6 +416,8 @@ def test_gpu_pool_prints_failure_traceback_and_log_path(tmp_path, monkeypatch, c
     fake_stage = fake_here / "run_stage.py"
     fake_stage.write_text(
         "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "print('worker stderr: CUDA OOM / killed exit=-9', file=sys.stderr)\n"
         "raise ValueError('synthetic H20 failure: diffusers mismatch')\n"
     )
     fake_stage.chmod(0o755)
@@ -440,6 +446,7 @@ def test_gpu_pool_prints_failure_traceback_and_log_path(tmp_path, monkeypatch, c
     captured = capsys.readouterr()
     assert f"[pool] Output directory: {out.resolve()}" in captured.out
     assert "H3-1024.log" in captured.err
+    assert "worker stderr: CUDA OOM / killed exit=-9" in captured.err
     assert "synthetic H20 failure: diffusers mismatch" in captured.err
     report = json.loads((out / "report.json").read_text())
     assert "synthetic H20 failure: diffusers mismatch" in report["workloads"]["H3-1024"]["error_summary"]

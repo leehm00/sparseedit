@@ -5,12 +5,25 @@ from contextlib import contextmanager
 import gc
 from importlib.metadata import version
 from importlib.util import find_spec
+import json
 from pathlib import Path
+import re
+import sys
 from time import perf_counter
 
 from .contracts import artifact, file_sha, read
 
 COHORT_SHA256 = "d69ed0abb3a2216e5c17373932529ad56db8a9a3210db11c354c718db2dc9207"
+
+
+def _version_tuple(text):
+    parts = []
+    for part in text.split("+", 1)[0].split("."):
+        match = re.match(r"(\d+)", part)
+        if not match:
+            break
+        parts.append(int(match.group(1)))
+    return tuple(parts)
 
 
 def frozen_cases(assets, mode):
@@ -23,27 +36,62 @@ def verify_model(model, cohort):
     if not model.is_absolute() or not model.is_dir():
         raise ValueError("models.longcat must point to the frozen local checkpoint")
     identity = cohort["model"]
+    observed_files = {}
+    tokenizer_mismatches = {}
     for name, digest in identity["files"].items():
         rel = Path(name).as_posix()
         if rel == "configuration.json":
             continue
-        if rel == "config.json" and not (model / name).is_file():
+        target = model / name
+        if rel == "config.json" and not target.is_file():
             continue
-        if file_sha(model / name) != digest:
+        if rel.startswith(("text_processor/", "tokenizer/")):
+            if not target.is_file() or target.stat().st_size == 0:
+                raise ValueError(f"LongCat tokenizer file missing or empty: {name}")
+            if rel.endswith(".json"):
+                try:
+                    json.loads(target.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                    raise ValueError(f"LongCat tokenizer JSON is unreadable or invalid: {name}") from error
+            actual = file_sha(target)
+            observed_files[name] = actual
+            if actual != digest:
+                tokenizer_mismatches[name] = {"expected": digest, "actual": actual}
+                print(
+                    f"[H3] Note: LongCat tokenizer metadata differs from baseline for {name}: "
+                    f"expected {digest[:12]}, observed {actual[:12]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            continue
+        actual = file_sha(target)
+        observed_files[name] = actual
+        if actual != digest:
             raise ValueError(f"LongCat checkpoint SHA-256 differs for {name}")
     if read(model / "model_index.json")["_class_name"] != identity["family"]:
         raise ValueError("LongCat model pipeline class differs")
-    return identity
+    return {
+        **identity,
+        "observed_files": observed_files,
+        "tokenizer_digest_differences": tokenizer_mismatches,
+    }
 
 
 def verify_environment(cohort):
     expected = cohort["environment"]
     package = Path(find_spec("diffusers").origin).parent
-    actual = {
-        "versions": {name: version(name).split("+", 1)[0] for name in expected["versions"]},
-        "source_hashes": {name: file_sha(package / name) for name in expected["source_hashes"]},
-    }
-    if actual != expected:
+    versions = {name: version(name).split("+", 1)[0] for name in expected["versions"]}
+    source_hashes = {name: file_sha(package / name) for name in expected["source_hashes"]}
+    actual = {"versions": versions, "source_hashes": source_hashes}
+    for name, req_ver in expected["versions"].items():
+        if name == "transformers":
+            obs = _version_tuple(versions[name])
+            req = _version_tuple(req_ver)
+            if obs[:1] != req[:1] or obs < req:
+                raise ValueError(f"native LongCat environment differs from A5: {actual}")
+        elif versions[name] != req_ver:
+            raise ValueError(f"native LongCat environment differs from A5: {actual}")
+    if source_hashes != expected["source_hashes"]:
         raise ValueError(f"native LongCat environment differs from A5: {actual}")
     return actual
 

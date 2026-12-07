@@ -186,6 +186,10 @@ def test_model_verifiers_accept_huggingface_layout_without_configuration_json(tm
         longcat_dir / "model_index.json", b'{"_class_name":"LongCatImageEditPipeline"}'
     )
     lc_tr_sha = write_file_sha(longcat_dir / "transformer/config.json", b'{"layers":10}')
+    lc_w_sha = write_file_sha(
+        longcat_dir / "transformer/diffusion_pytorch_model.safetensors", b"weights"
+    )
+    write_file_sha(longcat_dir / "text_processor/vocab.json", b'{"hello": 1}')
     cohort = {
         "model": {
             "family": "LongCatImageEditPipeline",
@@ -193,15 +197,88 @@ def test_model_verifiers_accept_huggingface_layout_without_configuration_json(tm
                 "configuration.json": "0" * 64,
                 "config.json": "1" * 64,
                 "model_index.json": lc_idx_sha,
+                "text_processor/vocab.json": "2" * 64,
                 "transformer/config.json": lc_tr_sha,
+                "transformer/diffusion_pytorch_model.safetensors": lc_w_sha,
             },
         }
     }
-    longcat.verify_model(longcat_dir, cohort)
+    verified_lc = longcat.verify_model(longcat_dir, cohort)
+    assert verified_lc["tokenizer_digest_differences"]["text_processor/vocab.json"]["expected"] == "2" * 64
+    (longcat_dir / "text_processor/vocab.json").write_bytes(
+        b"version https://git-lfs.github.com/spec/v1\n"
+    )
+    with pytest.raises(ValueError, match="vocab.json"):
+        longcat.verify_model(longcat_dir, cohort)
+    (longcat_dir / "text_processor/vocab.json").write_bytes(b'{"hello": 1}')
     (longcat_dir / "config.json").write_bytes(b"bad")
     with pytest.raises(ValueError, match="config.json"):
         longcat.verify_model(longcat_dir, cohort)
     (longcat_dir / "config.json").unlink()
-    (longcat_dir / "transformer/config.json").write_bytes(b'{"layers":99}')
-    with pytest.raises(ValueError, match="transformer/config.json"):
+    (longcat_dir / "transformer/diffusion_pytorch_model.safetensors").write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="diffusion_pytorch_model.safetensors"):
         longcat.verify_model(longcat_dir, cohort)
+
+
+def test_step_stats_keeps_total_sparse_count_while_excluding_capture_from_steady_ms():
+    actions = ["full"] * 8 + ["sparse"] * 15 + ["full"] + ["sparse"] * 4
+    values = [100.0 if i == 8 else 20.0 if action == "sparse" else 50.0 for i, action in enumerate(actions)]
+    stats = run_stage.step_stats(actions, values, capture_steps={8})
+    assert stats["full_steps"] == 9
+    assert stats["sparse_steps"] == 19
+    assert stats["reuse_steps"] == 0
+    assert stats["full_steps"] + stats["sparse_steps"] + stats["reuse_steps"] == 28
+    assert stats["sparse_step_ms"] == pytest.approx(20.0)
+
+
+def test_transformers_5x_compatibility_for_qwen_and_longcat(tmp_path, monkeypatch):
+    from track_h_qwen import native as qwen_native
+
+    versions = {"diffusers": "0.38.0", "transformers": "5.15.0"}
+    monkeypatch.setattr(qwen_native.metadata, "version", lambda pkg: versions[pkg])
+    assert qwen_native.verify_qwen_abi_versions() == versions
+
+    monkeypatch.setattr(
+        qwen_native.metadata,
+        "version",
+        lambda pkg: {"diffusers": "0.38.0", "transformers": "4.57.0"}[pkg],
+    )
+    with pytest.raises(ValueError, match="Qwen native ABI"):
+        qwen_native.verify_qwen_abi_versions()
+
+    monkeypatch.setattr(
+        qwen_native.metadata,
+        "version",
+        lambda pkg: {"diffusers": "0.37.0", "transformers": "5.15.0"}[pkg],
+    )
+    with pytest.raises(ValueError, match="Qwen native ABI"):
+        qwen_native.verify_qwen_abi_versions()
+
+    pkg_dir = tmp_path / "diffusers"
+    pkg_dir.mkdir()
+    (pkg_dir / "__init__.py").write_text("")
+    src_file = pkg_dir / "models/embeddings.py"
+    src_file.parent.mkdir(parents=True)
+    src_file.write_bytes(b"embeddings")
+    src_hash = hashlib.sha256(b"embeddings").hexdigest()
+    cohort = {
+        "environment": {
+            "versions": {"diffusers": "0.38.0", "torch": "2.11.0", "transformers": "5.5.3"},
+            "source_hashes": {"models/embeddings.py": src_hash},
+        }
+    }
+    monkeypatch.setattr(longcat, "find_spec", lambda _name: types.SimpleNamespace(origin=str(pkg_dir / "__init__.py")))
+    env_versions = {"diffusers": "0.38.0", "torch": "2.11.0+cu129", "transformers": "5.15.0"}
+    monkeypatch.setattr(longcat, "version", lambda name: env_versions[name])
+    actual = longcat.verify_environment(cohort)
+    assert actual["versions"]["transformers"] == "5.15.0"
+
+    bad_diffusers = {"diffusers": "0.39.0", "torch": "2.11.0+cu129", "transformers": "5.15.0"}
+    monkeypatch.setattr(longcat, "version", lambda name: bad_diffusers[name])
+    with pytest.raises(ValueError, match="LongCat environment"):
+        longcat.verify_environment(cohort)
+
+    monkeypatch.setattr(longcat, "version", lambda name: env_versions[name])
+    src_file.write_bytes(b"modified")
+    with pytest.raises(ValueError, match="LongCat environment"):
+        longcat.verify_environment(cohort)
