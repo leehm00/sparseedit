@@ -1323,13 +1323,24 @@ def test_summarize_h20_run_h8_ref_run_ssim_jaccard_and_task_strat(tmp_path):
                 full_steps=9, sparse_steps=19, reuse_steps=0, gpu_uuid="GPU-0", png=pq, png_sha256=hq,
             ))
     pq_h, hq_h = save_png(qm_dir, "heldout/output.png", pert)
-    qm_rows.append(dict(
-        resolution=768, split="online_heldout", ratio=0.2, effective_ratio=0.2, repetition=0,
-        source_id="s_bg", case_tag="background_change_aaa", arm="online_kb_masked",
-        request_wall_ms=380.0, dense_step_ms=40.0, sparse_step_ms=12.0, reuse_step_ms=0.0,
-        request_overhead_ms=100.0, capture_trials=1, capture_wall_ms=20.0, full_steps=9, sparse_steps=19,
-        reuse_steps=0, gpu_uuid="GPU-0", png=pq_h, png_sha256=hq_h,
-    ))
+    for i in range(3):
+        qm_rows.append(dict(
+            resolution=768, split="online_cal3", ratio=0.2, effective_ratio=0.2, repetition=0,
+            source_id=f"cal{i}", case_tag=f"cal_{i}", arm="online_kb_masked",
+            request_wall_ms=565.87, dense_step_ms=40.0, sparse_step_ms=12.0, reuse_step_ms=0.17,
+            request_overhead_ms=100.0, capture_trials=1, capture_wall_ms=20.0,
+            full_steps=9, sparse_steps=7, reuse_steps=12, gpu_uuid="GPU-0", png=pq_h, png_sha256=hq_h,
+        ))
+    for j in range(48):
+        src_id = "s_bg" if j == 0 else f"s_extra_{j:02d}"
+        c_tag = "background_change_aaa" if j == 0 else f"background_change_{j:03d}"
+        qm_rows.append(dict(
+            resolution=768, split="online_heldout", ratio=0.2, effective_ratio=0.2, repetition=0,
+            source_id=src_id, case_tag=c_tag, arm="online_kb_masked",
+            request_wall_ms=565.87, dense_step_ms=40.0, sparse_step_ms=12.0, reuse_step_ms=0.17,
+            request_overhead_ms=100.0, capture_trials=1, capture_wall_ms=20.0, full_steps=9, sparse_steps=7,
+            reuse_steps=12, gpu_uuid="GPU-0", png=pq_h, png_sha256=hq_h,
+        ))
     (qm_dir / "requests.json").write_text(json.dumps(qm_rows))
     (qm_dir / "sessions.json").write_text(json.dumps([
         dict(model="qwen", resolution=768, arm="online_kb_masked", case_tag="background_change_aaa",
@@ -1445,6 +1456,16 @@ def test_summarize_h20_run_h8_ref_run_ssim_jaccard_and_task_strat(tmp_path):
         "ssim=",
     ):
         assert expected in md_text, f"missing {expected!r} in paper_summary.md"
+
+    payload = json.loads(json_out.read_text(encoding="utf-8"))
+    h4_q768 = payload["H8"]["E2_h4_masked"]["qwen_768:online_kb_masked"]
+    assert h4_q768["status"] == "PASS"
+    assert h4_q768["calibration"]["constants"]["reuse_ms"] == pytest.approx(0.17)
+    qwen_strat_arms = {e["arm"] for e in payload["H8"]["E5_task_stratification"]["H8_Qwen_Masked"]}
+    flux_strat_arms = {e["arm"] for e in payload["H8"]["E5_task_stratification"]["H8_FLUX_768"]}
+    assert "online_kb_masked" in qwen_strat_arms
+    assert "online_kb_masked" not in flux_strat_arms
+    assert {"forward", "random_110", "tea_020", "online_pad64"} <= flux_strat_arms
 
 
 def test_score_table1_clip_math_and_sha256_verification(tmp_path):

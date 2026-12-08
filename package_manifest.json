@@ -237,7 +237,7 @@
     "scripts/roofline_calibration.py": "17006746f26b464cbcfd7c916830c2212c23d8ebb6c12bf27167d7349dc15391",
     "scripts/score_h20_v5.py": "3fc0171a727afed578dd2777dd67c13f9b63c283a8fb747ad1655a6133b610d3",
     "scripts/score_table1_clip_h20.py": "906d53d207da1fd80e07a149d8ddad3cc00bc54f0a86c9721a45ca733ae771df",
-    "scripts/summarize_h20_run.py": "b541a1b9579b101770a1904781ddcc5b5b02f22cda34a90b28ca51d23be7ad15",
+    "scripts/summarize_h20_run.py": "011f2a4d9c72d0def179b211b3249ce3d3af99c89566a4378ca24f3551679de4",
     "source/runtime/reuse_stage.py": "31f03f2a5b4603d0844e74cc347065f0a2d3fdb8d302c7e024b3a796a5b365ab",
     "source/sparseedit_qwen_online_serial.py": "d248f466523038c188a03c98508411b35216c9afc93c3c157d6e83d4826669d2",
     "source/track_h_qwen/frozen/flux/konly_routing.py": "b493ad29fbb32c79e08f65b469f46b96056eda65769286c0842d5f45f2fd8624",
@@ -1538,7 +1538,7 @@
     "track_h/run_h20.sh": "20752742a67ffe9d393a1739403edb6d6eda1bbc61a7227e60512e4e3f862282",
     "track_h/run_stage.py": "cfc89cb7805568f988f2484d741643b1b75593001bd9bffa3bb19a6f36c9adfe",
     "track_h/run_track_h.py": "6dfc295fa0a7caac5528e00441a3850527eb06443f6a2575f87a783d6533903c",
-    "track_h/tests/test_github_delivery.py": "8497a12fa16f07d661c182eb44cee1522f71c43259b8f6c5e56dbe9d315e7707",
+    "track_h/tests/test_github_delivery.py": "904ed34079226ee9066e3a563cc4ff1482850a69f26ff2ea18562bc509800e84",
     "track_h/tests/test_gpu_pool.py": "698cb9f620bb2d4cb12ab99e889d7649ed12272a3197d059db94b6d0126d60f2",
     "track_h/tests/test_h20_delivery_v5.py": "fdee0a0c8c2c0d98b59bafaf8ac0ac56b99dcea52f004631a93a2924d6247487",
     "track_h/tests/test_qwen_varlen_joint_cfg.py": "b1a0fd9f115e8a38bddcf3c8772f0179c127bf20e55961c247cc2bb29ba8146e"

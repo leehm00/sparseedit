@@ -920,11 +920,43 @@ def _summarize_h8(
     lines = ["## 8. H8 Hopper Diagnostics & Follow-ups", ""]
     out_data: dict[str, Any] = {}
 
-    _, h1_dense_fb = _build_dense_lookups(ref_h1_rows + rows, ref_arms=("dense",))
-    h1_dense_ex, _ = _build_dense_lookups(ref_h1_rows + rows, ref_arms=("dense",))
-    h2_dense_ex, h2_dense_fb = _build_dense_lookups(ref_h2_rows + rows, ref_arms=("dense",))
-    _, h3_dense_fb = _build_dense_lookups(ref_h3_rows + rows, ref_arms=("dense",))
-    h3_dense_ex, _ = _build_dense_lookups(ref_h3_rows + rows, ref_arms=("dense",))
+    qwen_dense_keys = {
+        (int(r["resolution"]), str(r.get("split", "")))
+        for r in rows
+        if r.get("arm") == "masked_joint_cfg_b2"
+    }
+    h1_h8_dense = [
+        r for r in rows
+        if r.get("arm") == "dense"
+        and (
+            str(r.get("split", "")) == "diag_qwen"
+            or "qwen-masked-" in str(r.get("png", ""))
+            or (
+                not str(r.get("png", "")).startswith("shards/")
+                and (int(r["resolution"]), str(r.get("split", ""))) in qwen_dense_keys
+            )
+        )
+    ]
+    h2_h8_dense = [
+        r for r in rows
+        if r.get("arm") == "dense"
+        and (
+            str(r.get("split", "")) == "diag_flux"
+            or str(r.get("split", "")).startswith("warm1536")
+            or any(
+                tag in str(r.get("png", ""))
+                for tag in ("diag-flux-", "flux-warm-", "selector-", "ext-heldout-", "routing-heldout-")
+            )
+        )
+    ]
+    h3_h8_dense = [
+        r for r in rows
+        if r.get("arm") == "dense"
+        and (str(r.get("split", "")) == "diag_longcat" or "diag-longcat-" in str(r.get("png", "")))
+    ]
+    h1_dense_ex, h1_dense_fb = _build_dense_lookups(ref_h1_rows + h1_h8_dense, ref_arms=("dense",))
+    h2_dense_ex, h2_dense_fb = _build_dense_lookups(ref_h2_rows + h2_h8_dense, ref_arms=("dense",))
+    h3_dense_ex, h3_dense_fb = _build_dense_lookups(ref_h3_rows + h3_h8_dense, ref_arms=("dense",))
 
     # 8.1 E1 Kernel profiles, backend probe, and SM90 microbenchmarks
     e1_rows = [r for r in rows if str(r.get("split", "")).startswith("diag_")]
@@ -1053,11 +1085,6 @@ def _summarize_h8(
             out_data["hopper_microbench"] = micro_files
 
     # 8.2 E2 Qwen Hopper-Native Masked + H4-masked transfer check
-    qwen_dense_keys = {
-        (int(r["resolution"]), str(r.get("split", "")))
-        for r in rows
-        if r.get("arm") == "masked_joint_cfg_b2"
-    }
     qwen_h8_all = [
         r for r in rows
         if r.get("arm") in ("masked_joint_cfg_b2", "online_kb_masked", "online_serial")
@@ -1101,9 +1128,17 @@ def _summarize_h8(
                     for r in rows
                     if int(r["resolution"]) == side and r.get("split") == "online_heldout" and r.get("arm") == "online_kb_masked"
                 ]
+                reuse_sub = [
+                    score_h20_v5.base_features(r) | {"reuse_ms": r["reuse_step_ms"]}
+                    for r in rows
+                    if int(r["resolution"]) == side
+                    and r.get("split") == "online_cal3"
+                    and r.get("arm") == "online_kb_masked"
+                    and (r.get("reuse_steps") or 0) > 0
+                ]
                 if len({r["source_id"] for r in cal_sub}) == 3 and len(cal_sub) == 9 and hold_sub:
                     try:
-                        pred_m = score_h20_v5.predict_group(cal_sub, hold_sub)
+                        pred_m = score_h20_v5.predict_group(cal_sub, hold_sub, reuse_sub)
                         cal_m = pred_m["calibration"]
                         val_m = pred_m["validation"]
                         gid = f"qwen_{side}:online_kb_masked"
@@ -1230,6 +1265,12 @@ def _summarize_h8(
     # 8.5 E5 External Baselines & Routing on Held-Out 48
     e5_arms = ("regione_c004", "tea_020", "konly_route", "fixed_middle")
     e5_rows = [r for r in rows if r.get("arm") in e5_arms]
+    ref_flux_768 = [
+        r for r in ref_h2_rows
+        if int(r.get("resolution", 0)) == 768
+        and r.get("split") == "online_heldout"
+        and r.get("arm") in ("online_pad64", "online_pack")
+    ]
     if e5_rows or routing_files:
         lines.append("### 8.5 E5 External Baselines & Routing (768px)\n")
         for s_name, info in routing_files:
@@ -1238,11 +1279,6 @@ def _summarize_h8(
                     f"- `{s_name}`: `k_mid={info.get('k_mid')}`, `cal3_routed_ks={info.get('cal3_routed_ks')}`, "
                     f"`heldout_routed_counts={info.get('heldout_routed_counts')}`\n"
                 )
-        ref_flux_768 = [
-            r for r in ref_h2_rows
-            if int(r.get("resolution", 0)) == 768 and r.get("split") == "online_heldout"
-            and r.get("arm") in ("online_pad64", "online_pack")
-        ]
         combined_e5 = e5_rows + ref_flux_768
         e5_sum = _summarize_request_groups(combined_e5, ref_lookup_exact=h2_dense_ex, ref_lookup_fallback=h2_dense_fb, enable_psnr=enable_psnr)
         lines.append(_render_request_table(combined_e5, e5_sum, ref_label="dense"))
@@ -1252,7 +1288,15 @@ def _summarize_h8(
     strat_entries = []
     if qwen_h8_all:
         strat_entries.append(("H8_Qwen_Masked", qwen_h8_all, h1_dense_ex, h1_dense_fb))
-    flux_h8_held = [r for r in rows if int(r.get("resolution", 0)) == 768 and str(r.get("split")) == "online_heldout"]
+    flux_h8_arms = set(sel_arms) | set(e5_arms)
+    flux_h8_held = [
+        r for r in rows
+        if int(r.get("resolution", 0)) == 768
+        and str(r.get("split")) == "online_heldout"
+        and r.get("arm") in flux_h8_arms
+    ]
+    seen_flux_arms = {str(r.get("arm")) for r in flux_h8_held}
+    flux_h8_held.extend(r for r in ref_flux_768 if str(r.get("arm")) not in seen_flux_arms)
     if flux_h8_held:
         strat_entries.append(("H8_FLUX_768", flux_h8_held, h2_dense_ex, h2_dense_fb))
     if strat_entries:
