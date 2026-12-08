@@ -1543,5 +1543,9 @@
     "track_h/tests/test_h20_delivery_v5.py": "fdee0a0c8c2c0d98b59bafaf8ac0ac56b99dcea52f004631a93a2924d6247487",
     "track_h/tests/test_qwen_varlen_joint_cfg.py": "b1a0fd9f115e8a38bddcf3c8772f0179c127bf20e55961c247cc2bb29ba8146e"
   },
+  "input_sha256": {
+    "roofline_summary_v2.json": "1a57c8414d4691b05f3ae36b501c920f4b0dcf90177dd515243f89a1eb75c630",
+    "sparseedit_track_h_v4.tar.gz": "64d67d5d1dbc44c51eb9fb613d2aa002ba5d0539eb082866be50fdb0f890e109"
+  },
   "kind": "track-h-single-gpu-v5"
 }
