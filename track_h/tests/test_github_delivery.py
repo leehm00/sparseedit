@@ -1445,3 +1445,350 @@ def test_summarize_h20_run_h8_ref_run_ssim_jaccard_and_task_strat(tmp_path):
         "ssim=",
     ):
         assert expected in md_text, f"missing {expected!r} in paper_summary.md"
+
+
+def test_score_table1_clip_math_and_sha256_verification(tmp_path):
+    import numpy as np
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_table1_clip_h20 as clip_t1
+
+    # 1. All 48 cells present in TABLE1_TARGETS
+    expected_cells = {
+        (m, b, a)
+        for m in clip_t1.MODELS
+        for b in clip_t1.BENCHMARKS
+        for a in clip_t1.METHODS
+    }
+    assert set(clip_t1.TABLE1_TARGETS) == expected_cells
+
+    # 2. Normalization, cosine metrics, and deterministic seed-110 bootstrap
+    scores = clip_t1.metric_scores([3.0, 4.0], [3.0, 4.0], [6.0, 8.0], [0.0, 5.0])
+    assert scores["preservation"] == pytest.approx(1.0)
+    assert scores["dense_fidelity"] == pytest.approx(1.0)
+    assert scores["text_alignment"] == pytest.approx(0.8)
+
+    b1 = clip_t1.bootstrap_mean([0.1, 0.2, 0.3, -0.05], resamples=500, seed=110)
+    b2 = clip_t1.bootstrap_mean([0.1, 0.2, 0.3, -0.05], resamples=500, seed=110)
+    assert b1 == b2
+    assert b1["negative_cases"] == 1
+    assert b1["CI95"][0] <= b1["mean"] <= b1["CI95"][1]
+
+    # 3. verify_clip_model_dir checks architecture, preprocessor config, and SHA-256
+    clip_dir = tmp_path / "clip-vit-base-patch32"
+    clip_dir.mkdir()
+    (clip_dir / "config.json").write_text(json.dumps({
+        "model_type": "clip",
+        "projection_dim": 512,
+        "vision_config": {"patch_size": 32, "hidden_size": 768, "image_size": 224},
+        "text_config": {"hidden_size": 512, "max_position_embeddings": 77},
+    }))
+    (clip_dir / "preprocessor_config.json").write_text(json.dumps(clip_t1.EXPECTED_PREPROCESSOR))
+    for fn in ("tokenizer_config.json", "special_tokens_map.json", "vocab.json", "merges.txt", "pytorch_model.bin"):
+        (clip_dir / fn).write_bytes(b"stub")
+
+    spec = clip_t1.verify_clip_model_dir(clip_dir)
+    assert spec["ready"] is True
+    assert spec["exact_frozen_match"] is False
+    assert spec["matched_pinned_files"] == 0
+    assert len(spec["mismatched_hashes"]) >= 7
+
+    # Missing weights marks ready=False
+    (clip_dir / "pytorch_model.bin").unlink()
+    assert clip_t1.verify_clip_model_dir(clip_dir)["ready"] is False
+
+
+def test_score_table1_clip_discovery_all_schemas(tmp_path, monkeypatch):
+    import numpy as np
+    from PIL import Image
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_table1_clip_h20 as clip_t1
+
+    def write_png(path: Path, rgb: tuple[int, int, int]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        arr = np.full((16, 16, 3), rgb, dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(path)
+        return path
+
+    data_root = tmp_path / "data"
+    kontext_ds = tmp_path / "datasets/kontext-bench"
+    (kontext_ds / "test/images").mkdir(parents=True)
+    src_k0 = write_png(kontext_ds / "test/images/0000.png", (40, 40, 200))
+    (kontext_ds / "test/metadata.jsonl").write_text(
+        json.dumps({
+            "file_name": "images/0000.png",
+            "instruction": "Turn the sky bright orange at sunset",
+            "category": "Instruction Editing - Global",
+            "key": "global_0000_00",
+            "image_idx": "0000",
+            "prompt_idx": "00",
+        }) + "\n"
+    )
+
+    # Schema B: FLUX GEdit sweep
+    flux_g = data_root / "flux_kontext_gedit_broad"
+    (flux_g / "shared/no_model").mkdir(parents=True)
+    src_g0 = write_png(flux_g / "shared/no_model/source_images/background_change_0001.png", (30, 180, 30))
+    (flux_g / "shared/no_model/cases.jsonl").write_text(json.dumps({
+        "category_slug": "background_change",
+        "case_tag": "background_change_0001",
+        "key": "0001",
+        "instruction": "Change background to snowy mountains",
+        "image_path": str(src_g0),
+    }) + "\n")
+    fg_dense = write_png(flux_g / "runs/dense/default/dense/background_change/background_change_0001/output.png", (100, 120, 140))
+    fg_se = write_png(flux_g / "runs/sparseedit/s1/sparseedit/background_change/background_change_0001/output.png", (105, 125, 145))
+    (flux_g / "sweep_manifest.json").write_text(json.dumps({
+        "configs": [
+            {"config_id": "dense_default", "method": "dense", "variant_id": "default", "output_root": str(flux_g / "runs/dense/default")},
+            {"config_id": "sparseedit_s1", "method": "sparseedit", "variant_id": "s1", "output_root": str(flux_g / "runs/sparseedit/s1")},
+        ]
+    }))
+    (flux_g / "dense_pair_eval").mkdir()
+    (flux_g / "dense_pair_eval/pair_metrics.csv").write_text(
+        "config_id,method,variant_id,category,case_tag,dense_seconds,candidate_seconds,case_speedup,psnr,ssim,lpips,dense_path,candidate_path\n"
+        f"sparseedit_s1,sparseedit,s1,background_change,background_change_0001,83.76,32.72,2.56,35.168,0.955,0.029,{fg_dense},{fg_se}\n"
+    )
+    (flux_g / "dense_pair_eval/config_summary.csv").write_text(
+        "config_id,method,variant_id,mean_psnr,mean_ssim,mean_lpips,mean_candidate_seconds,total_speedup\n"
+        "sparseedit_s1,sparseedit,s1,35.168,0.955,0.029,32.72,2.560\n"
+    )
+
+    # Schema C: FLUX Kontext SparseEdit replay
+    flux_k = data_root / "flux_kontext_sparseedit_replay"
+    (flux_k / "control").mkdir(parents=True)
+    (flux_k / "control/cases.jsonl").write_text(json.dumps({
+        "category_slug": "instruction_editing_global",
+        "case_tag": "global_0000_00",
+        "instruction": "Turn the sky bright orange at sunset",
+    }) + "\n")
+    fk_dense = write_png(flux_k / "runs/dense/instruction_editing_global/global_0000_00/output.png", (90, 110, 130))
+    fk_grid = write_png(flux_k / "runs/grid/g1/instruction_editing_global/global_0000_00/output.png", (92, 112, 132))
+    (flux_k / "metrics").mkdir()
+    (flux_k / "metrics/pair_metrics.csv").write_text(
+        "config_id,profile_id,case_tag,category_slug,source_key,dense_seconds,candidate_seconds,psnr,ssim,lpips,dense_path,candidate_path\n"
+        f"g1,g1,global_0000_00,instruction_editing_global,0000,83.77,36.81,33.221,0.948,0.051,{fk_dense},{fk_grid}\n"
+    )
+    (flux_k / "offline_route_analysis/routes/structure_3_rank").mkdir(parents=True)
+    (flux_k / "offline_route_analysis/routes/structure_3_rank/route_test_rows.csv").write_text(
+        "profile_id,case_tag,category_slug,lpips,psnr,ssim,candidate_seconds,dense_seconds,candidate_path,dense_path\n"
+        f"g1,global_0000_00,instruction_editing_global,0.051,33.221,0.948,36.81,83.77,{fk_grid},{fk_dense}\n"
+    )
+
+    # Schema A1: Qwen Kontext supported sweep
+    qk_sup = data_root / "kontext_all_baselines_28step_full/qwen_cfgon"
+    (qk_sup / "dense/no_model").mkdir(parents=True)
+    (qk_sup / "dense/no_model/selected_cases.jsonl").write_text(json.dumps({
+        "key": "global_0000_00",
+        "category_slug": "instruction_editing_global",
+        "instruction": "Turn the sky bright orange at sunset",
+        "image_path": str(src_k0),
+    }) + "\n")
+    qk_d = write_png(qk_sup / "dense/baseline/instruction_editing_global/global_0000_00/baseline/baseline.png", (110, 80, 70))
+    qk_tc = write_png(qk_sup / "teacache/tea_rel0p2/instruction_editing_global/global_0000_00/teacache/teacache.png", (114, 82, 72))
+    (qk_sup / "summary").mkdir()
+    (qk_sup / "summary/rows.csv").write_text(
+        "method,config_id,category_slug,case_tag,lpips_vs_dense,psnr_vs_dense,ssim_vs_dense,e2e_time_sec,baseline_e2e_time_sec,baseline_image_path,final_image_path\n"
+        f"dense,dense,instruction_editing_global,global_0000_00,0.0,inf,1.0,109.91,109.91,{qk_d},{qk_d}\n"
+        f"teacache,tea_rel0p2,instruction_editing_global,global_0000_00,0.067,27.917,0.917,57.70,109.91,{qk_d},{qk_tc}\n"
+    )
+
+    # Schema A2: LongCat Kontext SparseEdit replay (selected_rows WITHOUT final_image_path!)
+    lc_rep = data_root / "longcat_kontext_sparseedit_avd_28step_replay/cfg_on"
+    (lc_rep / "shared_metric_baseline/no_model").mkdir(parents=True)
+    (lc_rep / "shared_metric_baseline/no_model/selected_cases.jsonl").write_text(json.dumps({
+        "key": "global_0000_00",
+        "category_slug": "instruction_editing_global",
+        "instruction": "Turn the sky bright orange at sunset",
+    }) + "\n")
+    lc_d = write_png(lc_rep / "shared_metric_baseline/frontier/ratio_1p0/instruction_editing_global/global_0000_00/baseline/baseline.png", (50, 90, 120))
+    lc_se = write_png(lc_rep / "grid_noavd_f4/frontier/ratio_0p35/instruction_editing_global/global_0000_00/sparseedit/sparseedit.png", (54, 92, 122))
+    (lc_rep / "offline_route_analysis_10ratio").mkdir()
+    (lc_rep / "offline_route_analysis_10ratio/case_profile_rows.csv").write_text(
+        "category_slug,case_tag,profile_id,variant_label,ratio,lpips_vs_baseline,psnr_vs_baseline,ssim_vs_baseline,time_sec,estimated_baseline_time_sec,baseline_image_path,final_image_path\n"
+        f"instruction_editing_global,global_0000_00,grid_noavd_f4__sparseedit__ratio_0p35,grid_noavd_f4,0.35,0.050,30.342,0.933,26.91,49.16,{lc_d},{lc_se}\n"
+    )
+    (lc_rep / "full_dataset_replay/selected_rows").mkdir(parents=True)
+    (lc_rep / "full_dataset_replay/full_replay_summary.csv").write_text(
+        "policy,kind,case_count,mean_psnr,mean_ssim,mean_lpips,mean_time_sec,aggregate_speedup\n"
+        "base__structure_3_rank,warmup_route,1,30.342,0.933,0.050,26.91,1.827\n"
+    )
+    (lc_rep / "full_dataset_replay/selected_rows/base__structure_3_rank.csv").write_text(
+        "category_slug,case_tag,profile_id,ratio,variant_label,lpips_vs_baseline,psnr_vs_baseline,ssim_vs_baseline,time_sec,estimated_baseline_time_sec,baseline_image_path\n"
+        f"instruction_editing_global,global_0000_00,grid_noavd_f4__sparseedit__ratio_0p35,0.35,grid_noavd_f4,0.050,30.342,0.933,26.91,49.16,{lc_d}\n"
+    )
+
+    # Schema A3: Qwen GEdit cache sweep
+    qg = data_root / "gedit_cfg4_native_baselines_28_full"
+    (qg / "no_model").mkdir(parents=True)
+    (qg / "no_model/selected_cases.jsonl").write_text(json.dumps({
+        "case_tag": "background_change_0001",
+        "key": "0001",
+        "category_slug": "background_change",
+        "instruction": "Change background to snowy mountains",
+        "image_path": str(src_g0),
+    }) + "\n")
+    qg_d = write_png(qg / "baseline/background_change_0001/baseline.png", (70, 70, 70))
+    qg_re = write_png(qg / "regione/background_change_0001/regione.png", (73, 72, 71))
+    (qg / "gedit_frontier_strategy_rows.csv").write_text(
+        "strategy_name,config_id,category_slug,case_tag,lpips_vs_baseline,psnr_vs_baseline,ssim_vs_baseline,time_sec,estimated_baseline_time_sec,baseline_image_path,final_image_path\n"
+        f"regione,refresh_12,background_change,background_change_0001,0.041,29.355,0.979,49.57,109.85,{qg_d},{qg_re}\n"
+    )
+
+    # Schema D: Track H v5 run
+    th_run = tmp_path / "h20-v5-run"
+    th_d = write_png(th_run / "H1/768/dense.png", (80, 100, 120))
+    th_k = write_png(th_run / "H1/768/kb.png", (84, 102, 121))
+    (th_run / "H1/requests.json").write_text(json.dumps([
+        {
+            "resolution": 768, "split": "online_heldout", "ratio": 0.2, "repetition": 0,
+            "source_id": "src0", "case_tag": "background_change_0001", "arm": "dense",
+            "instruction": "Change background to snowy mountains", "request_wall_ms": 1000.0,
+            "png": "768/dense.png",
+        },
+        {
+            "resolution": 768, "split": "online_heldout", "ratio": 0.2, "repetition": 0,
+            "source_id": "src0", "case_tag": "background_change_0001", "arm": "online_kb",
+            "instruction": "Change background to snowy mountains", "request_wall_ms": 400.0,
+            "png": "768/kb.png",
+        },
+    ]))
+
+    # 1. Test --discover mode (without requiring CLIP weights)
+    out_disc = tmp_path / "out_disc"
+    rc = clip_t1.main([
+        "--discover",
+        "--data-root", str(data_root),
+        "--kontext-dataset", str(kontext_ds),
+        "--gedit-dataset", str(tmp_path / "no_gedit"),
+        "--clip-model", str(tmp_path / "no_clip"),
+        "--output-dir", str(out_disc),
+        "--quiet",
+    ])
+    assert rc == 0
+    disc_json = json.loads((out_disc / "table1_clip_discovery.json").read_text())
+    assert disc_json["matched_cells"]["FLUX.1 Kontext Dev|GEdit-Bench|SparseEdit"][0]["config_id"] == "sparseedit_s1"
+    assert disc_json["matched_cells"]["FLUX.1 Kontext Dev|KontextBench|SparseEdit"][0]["config_id"] == "route__structure_3_rank"
+    assert disc_json["matched_cells"]["Qwen-Image-Edit|KontextBench|TeaCache"][0]["config_id"] == "tea_rel0p2"
+    assert disc_json["matched_cells"]["LongCat-Image-Edit|KontextBench|SparseEdit"][0]["config_id"] == "base__structure_3_rank"
+    assert disc_json["matched_cells"]["Qwen-Image-Edit|GEdit-Bench|RegionE"][0]["config_id"] == "refresh_12"
+    assert disc_json["matched_cells"]["Qwen-Image-Edit|GEdit-Bench|Dense"][0]["existing_candidate_pngs"] == 1
+
+    # 2. Test full scoring with stubbed FrozenCLIPScorer
+    fake_clip = tmp_path / "fake_clip"
+    fake_clip.mkdir()
+    monkeypatch.setattr(
+        clip_t1,
+        "discover_clip_model_dir",
+        lambda explicit=None: ({"id": clip_t1.ENCODER_ID, "local_dir": str(fake_clip), "ready": True, "exact_frozen_match": True, "matched_pinned_files": 8, "total_pinned_files": 8, "mismatched_hashes": [], "weight_format": "pytorch_model.bin"}, [str(fake_clip)]),
+    )
+
+    class _FakeScorer:
+        def __init__(self, spec, *, device="auto", batch_size=None, cpu_threads=4):
+            self.device = "cpu"
+            self.batch_size = 4
+            self.identity = {
+                "encoder_id": clip_t1.ENCODER_ID,
+                "local_dir": str(fake_clip),
+                "exact_frozen_match": True,
+                "matched_pinned_files": 8,
+                "total_pinned_files": 8,
+                "mismatched_hashes": [],
+                "weight_format": "pytorch_model.bin",
+                "device": "cpu",
+                "dtype": "float32",
+                "attn_implementation": "eager",
+                "allow_tf32": False,
+                "processor_classes": {"image": "FakeImg", "text": "FakeTok"},
+                "model_class": "FakeCLIP",
+                "versions": {"torch": "2.x", "transformers": "5.x"},
+            }
+
+        def ensure_cached(self, cache, *, image_paths, in_memory_images, texts):
+            for digest, p in image_paths.items():
+                if digest in cache.images:
+                    cache.image_hits += 1
+                    continue
+                cache.image_misses += 1
+                arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float64).mean(axis=(0, 1))
+                vec = np.zeros(8, dtype=np.float64)
+                vec[:3] = arr + 1.0
+                cache.images[digest] = clip_t1.normalize_features(vec)
+            for txt in set(texts):
+                if txt in cache.texts:
+                    cache.text_hits += 1
+                    continue
+                cache.text_misses += 1
+                vec = np.zeros(8, dtype=np.float64)
+                vec[:3] = np.array([100.0 + len(txt), 90.0, 80.0])
+                cache.texts[txt] = (clip_t1.normalize_features(vec), len(txt.split()))
+
+    monkeypatch.setattr(clip_t1, "FrozenCLIPScorer", _FakeScorer)
+
+    out_score = tmp_path / "out_score"
+    cache_dir = tmp_path / "emb_cache"
+    rc = clip_t1.main([
+        "--data-root", str(data_root),
+        "--kontext-dataset", str(kontext_ds),
+        "--track-h-run", str(th_run),
+        "--gedit-dataset", str(tmp_path / "no_gedit"),
+        "--cache-dir", str(cache_dir),
+        "--output-dir", str(out_score),
+        "--write-rows",
+        "--quiet",
+    ])
+    assert rc == 0
+    summary = json.loads((out_score / "table1_clip_summary.json").read_text())
+    groups = summary["groups"]
+    assert any(g["method"] == "SparseEdit" and g["benchmark"] == "GEdit-Bench" and g["n_pairs"] == 1 for g in groups)
+    assert any(g["method"] == "SparseEdit" and g["benchmark"] == "KontextBench" and g["model"] == "LongCat-Image-Edit" and g["n_pairs"] == 1 for g in groups)
+    assert any(g["schema"] == "track_h_v5" and "online_kb" in g["config_id"] and g["n_pairs"] == 1 for g in groups)
+    dense_g = [g for g in groups if g["method"] == "Dense" and g["n_pairs"] > 0]
+    assert dense_g and all(g["clip_d"]["mean"] == pytest.approx(1.0) for g in dense_g)
+    sparse_g = [g for g in groups if g["method"] == "SparseEdit"]
+    assert all(g["clip_i"] is not None and g["clip_t"] is not None and g["delta_clip_t_vs_dense"] is not None for g in sparse_g)
+    assert (out_score / "table1_clip_rows.csv").is_file()
+    md = (out_score / "table1_clip_summary.md").read_text()
+    assert "## 3. Paper Table 1 Frozen CLIP Semantic Quality" in md
+    assert "## 4. Track H v5 / H8 Frozen CLIP Summary" in md
+    assert (cache_dir / "image_embeddings.npz").is_file()
+
+    # Second run reuses persistent cache
+    out_score2 = tmp_path / "out_score2"
+    rc2 = clip_t1.main([
+        "--data-root", str(data_root),
+        "--kontext-dataset", str(kontext_ds),
+        "--gedit-dataset", str(tmp_path / "no_gedit"),
+        "--cache-dir", str(cache_dir),
+        "--output-dir", str(out_score2),
+        "--quiet",
+    ])
+    assert rc2 == 0
+    summary2 = json.loads((out_score2 / "table1_clip_summary.json").read_text())
+    assert summary2["cache_stats"]["image_hits"] > 0 and summary2["cache_stats"]["image_misses"] == 0
+
+
+def test_score_table1_clip_missing_model_graceful_exit(tmp_path, capsys, monkeypatch):
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_table1_clip_h20 as clip_t1
+
+    monkeypatch.setattr(clip_t1, "discover_clip_model_dir", lambda explicit=None: (None, ["/missing/clip"]))
+    out_dir = tmp_path / "out_missing"
+    rc = clip_t1.main([
+        "--data-root", str(tmp_path / "empty_data"),
+        "--output-dir", str(out_dir),
+        "--quiet",
+    ])
+    assert rc == 2
+    assert (out_dir / "table1_clip_discovery.md").is_file()
+    err = capsys.readouterr().err
+    assert "openai/clip-vit-base-patch32" in err
+    assert "pytorch_model.bin" in err
+

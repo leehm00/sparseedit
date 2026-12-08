@@ -236,6 +236,7 @@
     "scripts/roofline_accounting.py": "27540f4b2b27cba9328e277a2459c5fd718b2c552b008b312bccab068c798329",
     "scripts/roofline_calibration.py": "17006746f26b464cbcfd7c916830c2212c23d8ebb6c12bf27167d7349dc15391",
     "scripts/score_h20_v5.py": "3fc0171a727afed578dd2777dd67c13f9b63c283a8fb747ad1655a6133b610d3",
+    "scripts/score_table1_clip_h20.py": "41d3767f19f6f9a0a49e286f4a51568f5dfd7559dcd33f3575acd6703ea110c9",
     "scripts/summarize_h20_run.py": "b541a1b9579b101770a1904781ddcc5b5b02f22cda34a90b28ca51d23be7ad15",
     "source/runtime/reuse_stage.py": "31f03f2a5b4603d0844e74cc347065f0a2d3fdb8d302c7e024b3a796a5b365ab",
     "source/sparseedit_qwen_online_serial.py": "d248f466523038c188a03c98508411b35216c9afc93c3c157d6e83d4826669d2",
@@ -1537,14 +1538,10 @@
     "track_h/run_h20.sh": "20752742a67ffe9d393a1739403edb6d6eda1bbc61a7227e60512e4e3f862282",
     "track_h/run_stage.py": "cfc89cb7805568f988f2484d741643b1b75593001bd9bffa3bb19a6f36c9adfe",
     "track_h/run_track_h.py": "6dfc295fa0a7caac5528e00441a3850527eb06443f6a2575f87a783d6533903c",
-    "track_h/tests/test_github_delivery.py": "b982413ff2726f6ab0b65eff2f80a6fb979e6410f1240326475ec9ec333c2979",
+    "track_h/tests/test_github_delivery.py": "21f916b15b1c58e887aa639a964706d052812e5c5e3a46e8016fed4f92be2c66",
     "track_h/tests/test_gpu_pool.py": "698cb9f620bb2d4cb12ab99e889d7649ed12272a3197d059db94b6d0126d60f2",
     "track_h/tests/test_h20_delivery_v5.py": "fdee0a0c8c2c0d98b59bafaf8ac0ac56b99dcea52f004631a93a2924d6247487",
     "track_h/tests/test_qwen_varlen_joint_cfg.py": "b1a0fd9f115e8a38bddcf3c8772f0179c127bf20e55961c247cc2bb29ba8146e"
-  },
-  "input_sha256": {
-    "roofline_summary_v2.json": "1a57c8414d4691b05f3ae36b501c920f4b0dcf90177dd515243f89a1eb75c630",
-    "sparseedit_track_h_v4.tar.gz": "64d67d5d1dbc44c51eb9fb613d2aa002ba5d0539eb082866be50fdb0f890e109"
   },
   "kind": "track-h-single-gpu-v5"
 }
