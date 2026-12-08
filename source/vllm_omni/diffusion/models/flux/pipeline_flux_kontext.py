@@ -582,9 +582,14 @@ class FluxKontextPipeline(
                 dense_graphs = self._track_a_dense_graphs = DenseBaselineGraphs()
             dense_before = dense_graphs.replay_counts()
 
-        profile_step_env = os.environ.get("SPARSEEDIT_PROFILE_STEP")
-        profile_dir_env = os.environ.get("SPARSEEDIT_PROFILE_DIR")
-        profile_target_step = int(profile_step_env) if (profile_step_env and profile_dir_env) else None
+        profile_step_env = (os.environ.get("SPARSEEDIT_PROFILE_STEP") or "").strip()
+        profile_dir_env = (os.environ.get("SPARSEEDIT_PROFILE_DIR") or "").strip()
+        ncu_step_env = (os.environ.get("SPARSEEDIT_NCU_STEP") or "").strip()
+        profile_target_step = (
+            int(profile_step_env)
+            if (profile_step_env and profile_dir_env)
+            else (int(ncu_step_env) if ncu_step_env else None)
+        )
 
         self.scheduler.set_begin_index(0)
         with self.progress_bar(total=len(timesteps)) as pbar:

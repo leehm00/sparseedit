@@ -80,6 +80,10 @@ STAGES = {
                {"key": "ext-heldout-1024", "model": "flux", "resolution": 1024},
                {"key": "flux-pareto-768", "model": "flux", "resolution": 768},
                {"key": "flux-pareto-1024", "model": "flux", "resolution": 1024},
+               {"key": "qwen-traj-masked-768", "model": "qwen", "resolution": 768},
+               {"key": "qwen-traj-masked-1024", "model": "qwen", "resolution": 1024},
+               {"key": "selector-late-768", "model": "flux", "resolution": 768},
+               {"key": "longcat-warm-1024", "model": "longcat", "resolution": 1024},
            ]},
 }
 DEFAULT_MODELS = {
@@ -310,7 +314,11 @@ def run(args, stages, plan, assets):
                 from ncu_step import run as run_ncu
 
                 try:
-                    receipt["optional_H5"] = {"status": run_ncu(Path(args.qwen_model), out / "H5", env)}
+                    receipt["optional_H5"] = {
+                        "status": run_ncu(
+                            Path(args.qwen_model), out / "H5", env, flux_model=Path(args.flux_model),
+                        )
+                    }
                 except Exception:
                     receipt["optional_H5"] = {"status": "FAILED", "traceback": traceback.format_exc()}
                     print(receipt["optional_H5"]["traceback"], file=sys.stderr, flush=True)
@@ -390,6 +398,7 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
                     sys.executable, "-u", str(HERE / "run_stage.py"), "H5",
                     "--output", str(out), "--mode", args.run_mode,
                     "--model", str(Path(plan["model_paths"]["qwen"]).resolve()),
+                    "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),
                     "--stage-dir", str((out / "H5").resolve()),
                 ]
             elif "shard_key" in job:

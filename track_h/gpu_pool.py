@@ -40,8 +40,12 @@ WORKLOAD_PRIORITY = {
     "H9-ext-heldout-1024": 30,
     "H9-qwen-budget-1024": 31,
     "H9-longcat-budget-1024": 32,
-    "H9-flux-pareto-1024": 33,
-    "H9-flux-pareto-768": 34,
+    "H9-qwen-traj-masked-1024": 33,
+    "H9-qwen-traj-masked-768": 34,
+    "H9-longcat-warm-1024": 35,
+    "H9-flux-pareto-1024": 36,
+    "H9-selector-late-768": 37,
+    "H9-flux-pareto-768": 38,
 }
 
 

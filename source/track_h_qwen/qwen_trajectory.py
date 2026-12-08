@@ -68,8 +68,10 @@ class TrajectoryHooks:
                 ("positive", "prompt_embeds"), ("negative", "negative_prompt_embeds")
             )
         }
-        if self.trajectory_arm == "varlen_eager":
-            self.arena = QwenCacheArena(self._prompt_masks, self._prompt_lengths)
+        if self.trajectory_arm in ("varlen_eager", "masked_eager"):
+            self.arena = QwenCacheArena(
+                self._prompt_masks, self._prompt_lengths, attention=self.compact_attention,
+            )
         result = super().run(*args, **kwargs)
         result.metadata.update(
             trajectory_arm=self.trajectory_arm,
@@ -203,17 +205,26 @@ class TrajectoryHooks:
 class TrajectoryDenoiser(TrajectoryHooks, QwenSparseDenoiser):
     def __init__(self, pipeline, config, arm, *, collect=True, force=None, probe=None):
         base_arm = arm.removeprefix("forced_")
-        joint = base_arm in ("varlen_eager", "varlen_graph", "fp32_decision")
-        super().__init__(pipeline, config, mode="ready", freeze_text=True,
-                         graph=joint, joint_cfg=joint, online=True)
-        if base_arm == "varlen_eager":
+        masked = "masked" in base_arm
+        joint = base_arm in (
+            "varlen_eager", "varlen_graph", "masked_eager", "masked_graph", "fp32_decision",
+        )
+        super().__init__(
+            pipeline, config, mode="ready", freeze_text=True,
+            graph=joint, joint_cfg=joint,
+            compact_attention="masked" if masked else "varlen",
+            online=True,
+        )
+        if base_arm in ("varlen_eager", "masked_eager"):
             self.graph = False
         self.configure(base_arm, collect=collect, force=force, probe=probe)
 
     def _switch_to_joint(self):
         # Transfer the calibrated serial cache one layer at a time so two full
         # arenas never coexist. The prospective graph then sees the packed KV.
-        arena = QwenCacheArena(self._prompt_masks, self._prompt_lengths)
+        arena = QwenCacheArena(
+            self._prompt_masks, self._prompt_lengths, attention=self.compact_attention,
+        )
         for layer in range(len(self.pipeline.transformer.transformer_blocks)):
             for name, branch_state in self.branches.items():
                 source = branch_state.cache.layers.pop((name, layer))
@@ -226,7 +237,9 @@ class TrajectoryDenoiser(TrajectoryHooks, QwenSparseDenoiser):
 
     def _forward(self, branch, **kwargs):
         if self.action == "sparse" and branch == "positive":
-            terminal = self.trajectory_arm == "b1_decision_terminal_b2" and self.step == 27
+            terminal = self.trajectory_arm in (
+                "b1_decision_terminal_b2", "b1_decision_terminal_b2_masked",
+            ) and self.step == 27
             probe = self.probe is not None and self.step == self.probe[0]
             if terminal or probe:
                 if probe and self.audit_enabled:

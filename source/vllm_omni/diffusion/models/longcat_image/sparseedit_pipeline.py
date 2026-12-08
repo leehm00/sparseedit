@@ -93,7 +93,40 @@ class LongCatSparseDenoiser:
         self.graph_buffers: dict[str, LongCatStableBuffers] = {}
         self.graph_replays = {"positive": 0, "negative": 0}
         self.graph_fallbacks: list[str] = []
+        self.capture_step_indices: set[int] = set()
         self.fixed_trace: FixedMaskTrace | None = None
+        self._flow_times: list[float] | None = None
+        self._warmup_flow_time: float | None = None
+        self._grid_shape: tuple[int, int] | None = None
+        self._fixed_indices: list[torch.Tensor | None] | None = None
+        self._reference_latents: torch.Tensor | None = None
+        self._original_transformer_forward = None
+        self._original_scheduler_step = None
+
+    def reset_for_session_request(self) -> None:
+        """Reset per-request state while preserving captured CUDA graphs and ready KV arena."""
+        for state in self.branches.values():
+            state.pending = None
+            if self.mode != "ready":
+                state.cache.reset_request()
+        self.history = SparseEditVelocityHistory(self.config)
+        self.timer = DeviceEventTimer(False)
+        self.step = -1
+        self.action = "full"
+        self.indices = None
+        self.online_policy = None
+        self.reuse_decision = None
+        self.trace_device_rows = []
+        self.branch_order = []
+        self.admission = None
+        self.capture_step_indices = set()
+        self.graph_replays = {"positive": 0, "negative": 0}
+        self.graph_fallbacks = []
+        self.fixed_trace = None
+        self._flow_times = None
+        self._warmup_flow_time = None
+        self._fixed_indices = None
+        self._reference_latents = None
         self._original_transformer_forward = None
         self._original_scheduler_step = None
 
@@ -184,6 +217,9 @@ class LongCatSparseDenoiser:
                     if not self.graph_fallback:
                         raise
                     self.graph_fallbacks.append(f"{branch}:{type(error).__name__}:{error}")
+                else:
+                    if buffers.graph is not None:
+                        self.capture_step_indices.add(self.step)
             if buffers.graph is not None:
                 prediction = buffers.replay()
                 self.graph_replays[branch] += 1
@@ -198,7 +234,7 @@ class LongCatSparseDenoiser:
         if args:
             raise RuntimeError("native LongCat transformer wrapper expects keyword arguments")
         if self.full_img_ids is None:
-            self.full_img_ids = kwargs["img_ids"]
+            self.full_img_ids = kwargs["img_ids"].clone()
             self.generated_tokens = kwargs["hidden_states"].shape[1] // 2
             self.reference_tokens = kwargs["hidden_states"].shape[1] - self.generated_tokens
             if self.reference_tokens <= 0:
@@ -209,6 +245,17 @@ class LongCatSparseDenoiser:
             if height * width != self.generated_tokens:
                 raise ValueError("generated LongCat IDs do not describe a rectangular grid")
             self._grid_shape = (height, width)
+        elif self._flow_times is None:
+            if kwargs["img_ids"].shape != self.full_img_ids.shape:
+                raise ValueError("native LongCat image IDs changed shape across warm session requests")
+            self.full_img_ids.copy_(kwargs["img_ids"])
+            ids = self.full_img_ids[:self.generated_tokens]
+            height = int(ids[:, 1].max().item() - ids[:, 1].min().item() + 1)
+            width = int(ids[:, 2].max().item() - ids[:, 2].min().item() + 1)
+            if (height, width) != self._grid_shape:
+                raise ValueError("native LongCat grid shape changed across warm session requests")
+
+        if self._flow_times is None:
             device = kwargs["hidden_states"].device
             self._flow_times = self._timesteps().detach().to("cpu", torch.float32).div(1000).tolist()
             if self.online:
@@ -232,7 +279,9 @@ class LongCatSparseDenoiser:
                     expected_action = "full" if row.step in self.config.dense_steps else "sparse"
                     if row.action != expected_action:
                         raise ValueError("fixed trace action differs from current protocol")
-            self._fixed_indices = [None if row.action == "full" else torch.tensor(row.indices, dtype=torch.long, device=device) for row in self.fixed_trace.steps] if self.fixed_trace is not None else None
+                self._fixed_indices = [None if row.action == "full" else torch.tensor(row.indices, dtype=torch.long, device=device) for row in self.fixed_trace.steps]
+            else:
+                self._fixed_indices = None
         if len(self.branch_order) == 0:
             self._start_step(kwargs["hidden_states"][:, :self.generated_tokens])
             if not self.timer.enabled and kwargs["hidden_states"].device.type == "cuda":
@@ -290,8 +339,8 @@ class LongCatSparseDenoiser:
         self.admission = [] if admission_tensors else None
         self._flow_times = None
         self._warmup_flow_time = None
-        self._grid_shape = None
         self._fixed_indices = None
+        self.capture_step_indices = set()
         self._original_scheduler_step = self.pipeline.scheduler.step
         transformer = self.pipeline.transformer
         scheduler = self.pipeline.scheduler
@@ -317,7 +366,10 @@ class LongCatSparseDenoiser:
         metadata = {
             "mode": self.mode, "arithmetic": "native_common", "device_events": self.timer.milliseconds(),
             "denoising_wall_seconds": time.perf_counter() - started,
-            "graph_requested": self.graph, "graph_replays": self.graph_replays, "graph_fallbacks": self.graph_fallbacks,
+            "graph_requested": self.graph,
+            "graph_replays": self.graph_replays,
+            "capture_step_indices": sorted(self.capture_step_indices),
+            "graph_fallbacks": self.graph_fallbacks,
             "reference_tokens_stale_until_refresh": True,
             "velocity_reuse": "paper_k_plus_b" if self.online else "inactive_rows_only_no_step_skip",
             "routing": self.online_policy.route if self.online else None,

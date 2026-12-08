@@ -85,6 +85,7 @@ class QwenOnlineSerialGraph(QwenSparseDenoiser):
             self.graph_replays[branch] += 1
             if capture:
                 self.serial_captures[branch] = self.serial_captures.get(branch, 0) + 1
+                self.capture_step_indices.add(self.step)
         else:
             prediction = forward()
         state.pending = prediction

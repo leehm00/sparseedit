@@ -26,7 +26,7 @@ import math
 import os
 from pathlib import Path
 import re
-from statistics import mean
+from statistics import mean, median
 import sys
 import time
 from typing import Any, Callable
@@ -347,6 +347,65 @@ def _fmt_float(val: float | None, digits: int = 4, default: str = "-") -> str:
     if not math.isfinite(val):
         return default
     return f"{val:.{digits}f}"
+
+
+GLOBAL_TASK_TYPES = frozenset({"background_change", "style_change", "tone_transfer"})
+
+
+def _compute_pair_ssim_and_exact(out_path: Path, dense_path: Path, *, same_sha: bool = False) -> tuple[float, bool]:
+    """Compute Gaussian-windowed RGB SSIM and exact pixel equality between two PNG paths."""
+    import numpy as np
+    from PIL import Image
+
+    if same_sha or out_path.resolve() == dense_path.resolve():
+        return 1.0, True
+    with Image.open(dense_path) as d_im:
+        d_rgb = d_im.convert("RGB")
+        d_size = d_rgb.size
+        b_u8 = np.asarray(d_rgb, dtype=np.uint8)
+    with Image.open(out_path) as o_im:
+        o_rgb = o_im.convert("RGB")
+        same_size = o_rgb.size == d_size
+        if not same_size:
+            o_rgb = o_rgb.resize(d_size, Image.Resampling.BICUBIC)
+        a_u8 = np.asarray(o_rgb, dtype=np.uint8)
+    if same_size and np.array_equal(a_u8, b_u8):
+        return 1.0, True
+    a = a_u8.astype(np.float64)
+    b = b_u8.astype(np.float64)
+    coords = np.arange(11, dtype=np.float64) - 5.0
+    kern = np.exp(-(coords ** 2) / (2.0 * 1.5 * 1.5))
+    kern /= kern.sum()
+
+    def _conv(stack: np.ndarray) -> np.ndarray:
+        k = len(kern)
+        if stack.shape[0] < k or stack.shape[1] < k:
+            return np.mean(stack, axis=(0, 1), keepdims=True)
+        h_lim = stack.shape[1] - k + 1
+        horiz = np.zeros((stack.shape[0], h_lim, stack.shape[2]), dtype=np.float64)
+        for idx_k, w_k in enumerate(kern):
+            horiz += float(w_k) * stack[:, idx_k : idx_k + h_lim, :]
+        v_lim = stack.shape[0] - k + 1
+        vert = np.zeros((v_lim, h_lim, stack.shape[2]), dtype=np.float64)
+        for idx_k, w_k in enumerate(kern):
+            vert += float(w_k) * horiz[idx_k : idx_k + v_lim, :, :]
+        return vert
+
+    c = a.shape[2]
+    blurred = _conv(np.concatenate([a, b, a * a, b * b, a * b], axis=2))
+    ux = blurred[..., :c]
+    uy = blurred[..., c : 2 * c]
+    exx = blurred[..., 2 * c : 3 * c]
+    eyy = blurred[..., 3 * c : 4 * c]
+    exy = blurred[..., 4 * c : 5 * c]
+    sxx = np.maximum(0.0, exx - ux * ux)
+    syy = np.maximum(0.0, eyy - uy * uy)
+    sxy = exy - ux * uy
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    num = (2.0 * ux * uy + c1) * (2.0 * sxy + c2)
+    den = (ux * ux + uy * uy + c1) * (sxx + syy + c2)
+    return float(np.mean(num / den)), False
 
 
 def _fmt_signed_ci(delta: dict[str, Any] | None, digits: int = 4) -> str:
@@ -2898,13 +2957,16 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
         if (
             "longcat" in png_rel
             or "longcat" in spl_l
-            or arm_l in ("sparse_graph", "sparse_graph_sidestream")
+            or "warm_longcat" in spl_l
+            or arm_l in ("sparse_graph", "sparse_graph_sidestream", "sparse_graph_cold", "sparse_graph_hot")
+            or (arm_l == "ready" and ("longcat" in png_rel or "longcat" in spl_l))
             or (arm_l.startswith("online_kb_b") and not arm_l.endswith("_masked") and "qwen" not in png_rel)
         ):
             return "LongCat-Image-Edit"
         if (
             "qwen" in png_rel
             or "qwen" in spl_l
+            or "trajectory" in spl_l
             or spl_l == "h6_trajectory"
             or arm_l.endswith("_masked")
             or arm_l in (
@@ -2917,7 +2979,12 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
                 "forced_b1_eager",
                 "forced_varlen_eager",
                 "forced_varlen_graph",
+                "forced_masked_eager",
+                "forced_masked_graph",
+                "masked_eager",
+                "masked_graph",
                 "b1_decision_terminal_b2",
+                "b1_decision_terminal_b2_masked",
                 "serial_graph",
                 "varlen_eager",
                 "varlen_graph",
@@ -3296,6 +3363,7 @@ class ScoredGroup:
     clip_t: dict[str, Any] | None
     delta_clip_t_vs_dense: dict[str, Any] | None
     delta_clip_i_vs_dense: dict[str, Any] | None
+    exact_images: int | None = None
     per_case_rows: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -3307,6 +3375,7 @@ def score_candidate_configs(
     meta_index: BenchmarkMetadataIndex,
     limit_cases: int | None = None,
     lpips_scorer: OfflineLPIPSScorer | None = None,
+    compute_ssim_exact: bool = False,
 ) -> list[ScoredGroup]:
     """Score a list of CandidateConfigs with the frozen CLIP encoder + paired bootstrap CI."""
     # First register any manifests referenced by configs
@@ -3384,6 +3453,8 @@ def score_candidate_configs(
     # Pass 1: score each config and retain per-source dense CLIP scores for paired delta CI
     dense_ref_scores: dict[tuple[str, str, str, str], dict[str, dict[str, float]]] = defaultdict(lambda: defaultdict(dict))
     lpips_cache: dict[tuple[str, str], float] = {}
+    ssim_exact_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+    want_ssim = bool(compute_ssim_exact or lpips_scorer is not None)
     results: list[ScoredGroup] = []
 
     for cfg, items in resolved_configs:
@@ -3444,6 +3515,23 @@ def score_candidate_configs(
                             same_sha=(x["out_key"] == x["dense_key"]),
                         )
                         lpips_cache[lp_key] = lpips_val
+            ssim_val = r_obj.ssim
+            exact_val: bool | None = None
+            if want_ssim:
+                same_sha = x["out_key"] == x["dense_key"]
+                if cfg.method == "Dense" or same_sha:
+                    exact_val = True
+                    if ssim_val is None:
+                        ssim_val = 1.0
+                else:
+                    se_key = (x["out_key"], x["dense_key"])
+                    cached_se = ssim_exact_cache.get(se_key)
+                    if cached_se is None:
+                        cached_se = _compute_pair_ssim_and_exact(r_obj.output_path, x["dense_path"], same_sha=False)
+                        ssim_exact_cache[se_key] = cached_se
+                    if ssim_val is None:
+                        ssim_val = cached_se[0]
+                    exact_val = cached_se[1]
             case_rows.append(
                 {
                     "model": cfg.model,
@@ -3460,7 +3548,9 @@ def score_candidate_configs(
                     "dense_clip_t": dense_self["text_alignment"],
                     "lpips": lpips_val,
                     "psnr": r_obj.psnr,
-                    "ssim": r_obj.ssim,
+                    "ssim": ssim_val,
+                    "exact": exact_val,
+                    "_output_path": str(r_obj.output_path),
                     "text": x["text"],
                     "text_tokens": tok_cnt,
                     "text_truncated": tok_cnt > 77,
@@ -3496,6 +3586,7 @@ def score_candidate_configs(
         lp_list = [cr["lpips"] for cr in case_rows if cr["lpips"] is not None]
         ps_list = [cr["psnr"] for cr in case_rows if cr["psnr"] is not None and math.isfinite(cr["psnr"])]
         ss_list = [cr["ssim"] for cr in case_rows if cr["ssim"] is not None]
+        ex_list = [cr["exact"] for cr in case_rows if cr.get("exact") is not None]
         results.append(
             ScoredGroup(
                 label=f"{cfg.model}/{cfg.benchmark}/{cfg.method}/{cfg.config_id}",
@@ -3523,10 +3614,167 @@ def score_candidate_configs(
                 clip_t=clip_t_boot,
                 delta_clip_t_vs_dense=delta_t_boot,
                 delta_clip_i_vs_dense=delta_i_boot,
+                exact_images=sum(1 for e in ex_list if e) if ex_list else None,
                 per_case_rows=case_rows,
             )
         )
     return results
+
+
+def compute_track_h_task_stratification(scored_groups: list[ScoredGroup]) -> list[dict[str, Any]]:
+    """Aggregate Track H online_heldout quality/CLIP by Local (8 cats) vs Global (3 cats) and per category."""
+    th_held = [
+        g for g in scored_groups
+        if g.schema == "track_h_v5"
+        and len(g.config_id.split("|")) >= 5
+        and g.config_id.split("|")[2] == "online_heldout"
+        and g.config_id.split("|")[4] != "dense"
+    ]
+    out: list[dict[str, Any]] = []
+    for g in th_held:
+        parts = g.config_id.split("|")
+        stage_s, res_s, _, k_s, arm_s = parts[:5]
+        by_regime: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for cr in g.per_case_rows:
+            cat = str(cr.get("category") or "unknown")
+            regime = "Global (3 cats)" if cat in GLOBAL_TASK_TYPES else "Local (8 cats)"
+            by_regime[regime].append(cr)
+            by_cat[cat].append(cr)
+
+        def _agg(bucket: str, kind: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+            lp = [x["lpips"] for x in items if x.get("lpips") is not None]
+            ss = [x["ssim"] for x in items if x.get("ssim") is not None]
+            cd = [x["clip_d"] for x in items if x.get("clip_d") is not None]
+            ct = [x["clip_t"] for x in items if x.get("clip_t") is not None]
+            dt = [x["clip_t"] - x["dense_clip_t"] for x in items if x.get("clip_t") is not None and x.get("dense_clip_t") is not None]
+            return {
+                "model": g.model,
+                "stage": stage_s,
+                "res": res_s,
+                "k": k_s,
+                "arm": arm_s,
+                "scope": kind,
+                "bucket": bucket,
+                "n": len(items),
+                "lpips": mean(lp) if lp else None,
+                "ssim": mean(ss) if ss else None,
+                "clip_d": mean(cd) if cd else None,
+                "clip_t": mean(ct) if ct else None,
+                "delta_clip_t": mean(dt) if dt else None,
+            }
+
+        for regime in ("Local (8 cats)", "Global (3 cats)"):
+            if by_regime.get(regime):
+                out.append(_agg(regime, "regime", by_regime[regime]))
+        for cat in sorted(by_cat):
+            out.append(_agg(cat, "category", by_cat[cat]))
+    return out
+
+
+def compute_qwen_masked_vs_serial_parity(
+    all_configs: list[CandidateConfig],
+    *,
+    scored_groups: list[ScoredGroup],
+    lpips_scorer: OfflineLPIPSScorer | None,
+) -> list[dict[str, Any]]:
+    """Pairwise LPIPS/SSIM/exact/trace-divergence comparison of Qwen online_kb_masked vs online_serial."""
+    scored_by_id = {(g.run_dir, g.config_id): g for g in scored_groups}
+    masked_by_rk: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    serial_by_rk: dict[tuple[str, str, str], str] = {}
+
+    for cfg in all_configs:
+        if cfg.schema != "track_h_v5" or cfg.model != "Qwen-Image-Edit":
+            continue
+        parts = cfg.config_id.split("|")
+        if len(parts) < 5 or parts[2] != "online_heldout":
+            continue
+        res_s, k_s, arm_s = parts[1], parts[3], parts[4]
+        if arm_s not in ("online_kb_masked", "online_serial"):
+            continue
+        sg = scored_by_id.get((str(cfg.run_dir), cfg.config_id))
+        if sg is not None and sg.per_case_rows:
+            entries = [
+                {"source_id": str(cr["source_id"]), "output_path": Path(cr["_output_path"])}
+                for cr in sg.per_case_rows
+                if cr.get("_output_path")
+            ]
+        else:
+            entries = [
+                {"source_id": str(r.source_id or r.case_tag), "output_path": r.output_path}
+                for r in cfg.load_rows()
+                if r.output_path.is_file()
+            ]
+        for ent in entries:
+            if arm_s == "online_kb_masked":
+                masked_by_rk[(res_s, k_s)].append(ent)
+            else:
+                serial_by_rk.setdefault((res_s, k_s, ent["source_id"]), str(ent["output_path"]))
+
+    rows_out: list[dict[str, Any]] = []
+    for (res_s, k_s), m_entries in sorted(masked_by_rk.items()):
+        seen_src: set[str] = set()
+        lpips_vals: list[float] = []
+        ssim_vals: list[float] = []
+        exact_n = 0
+        paired_n = 0
+        trace_checked = 0
+        trace_diverged = 0
+        div_steps: list[int] = []
+        for ent in m_entries:
+            sid = ent["source_id"]
+            if sid in seen_src:
+                continue
+            s_path_str = serial_by_rk.get((res_s, k_s, sid))
+            if not s_path_str:
+                continue
+            m_path = ent["output_path"]
+            s_path = Path(s_path_str)
+            if not m_path.is_file() or not s_path.is_file():
+                continue
+            seen_src.add(sid)
+            paired_n += 1
+            same_sha = sha256_file(m_path) == sha256_file(s_path)
+            ssim_v, exact_v = _compute_pair_ssim_and_exact(m_path, s_path, same_sha=same_sha)
+            ssim_vals.append(ssim_v)
+            if exact_v:
+                exact_n += 1
+            if lpips_scorer is not None:
+                lpips_vals.append(lpips_scorer.score_pair_paths(m_path, s_path, same_sha=same_sha))
+            m_tr = m_path.with_name("trace.json")
+            s_tr = s_path.with_name("trace.json")
+            if m_tr.is_file() and s_tr.is_file():
+                mt = json.loads(m_tr.read_text(encoding="utf-8")).get("steps") or []
+                st = json.loads(s_tr.read_text(encoding="utf-8")).get("steps") or []
+                if len(mt) == len(st) and mt:
+                    trace_checked += 1
+                    div = next(
+                        (
+                            idx for idx, (l, r) in enumerate(zip(mt, st))
+                            if l.get("action") != r.get("action") or (l.get("indices") or []) != (r.get("indices") or [])
+                        ),
+                        None,
+                    )
+                    if div is not None:
+                        trace_diverged += 1
+                        div_steps.append(div)
+        if paired_n > 0:
+            rows_out.append(
+                {
+                    "model": "Qwen-Image-Edit",
+                    "res": res_s,
+                    "k": k_s,
+                    "arm": "online_kb_masked_vs_serial",
+                    "n": paired_n,
+                    "exact_n": exact_n,
+                    "lpips_vs_serial": mean(lpips_vals) if lpips_vals else None,
+                    "ssim_vs_serial": mean(ssim_vals) if ssim_vals else None,
+                    "trace_checked": trace_checked,
+                    "trace_diverged": trace_diverged,
+                    "first_div_step_median": median(div_steps) if div_steps else None,
+                }
+            )
+    return rows_out
 
 
 # ---------------------------------------------------------------------------
@@ -3552,6 +3800,8 @@ def render_markdown_report(
     show_table1_coverage: bool = True,
     lpips_status: str | None = None,
     discover_qwen_ablations: bool = False,
+    task_stratification: list[dict[str, Any]] | None = None,
+    qwen_serial_parity: list[dict[str, Any]] | None = None,
 ) -> str:
     lines: list[str] = []
     mode_tag = "Discovery Audit" if discover_only else "Frozen CLIP Scoring Report"
@@ -3708,6 +3958,7 @@ def render_markdown_report(
             parts = g.config_id.split("|")
             stage_s, res_s, split_s, k_s, arm_s = (parts + ["-"] * 5)[:5]
             trunc_pct = f"{(100.0 * g.truncated_texts / g.n_pairs):.1f}%" if g.n_pairs > 0 else "-"
+            exact_str = f"{g.exact_images}/{g.n_pairs}" if g.exact_images is not None else "-"
             th_rows.append([
                 g.model,
                 stage_s,
@@ -3717,6 +3968,8 @@ def render_markdown_report(
                 arm_s,
                 f"{g.n_pairs}",
                 _fmt_float(g.lpips, 3),
+                _fmt_float(g.ssim, 3),
+                exact_str,
                 _fmt_float(g.clip_d["mean"] if g.clip_d else None, 4),
                 _fmt_float(g.clip_i["mean"] if g.clip_i else None, 4),
                 _fmt_float(g.clip_t["mean"] if g.clip_t else None, 4),
@@ -3724,8 +3977,59 @@ def render_markdown_report(
                 trunc_pct,
             ])
         lines.append(_md_table(
-            ["Model", "Stage", "Res", "Split", "k", "Arm", "N", "LPIPS↓", "CLIP-D↑", "CLIP-I↑", "CLIP-T↑", "ΔCLIP-T [95% CI]", "Trunc%"],
+            ["Model", "Stage", "Res", "Split", "k", "Arm", "N", "LPIPS↓", "SSIM↑", "Exact", "CLIP-D↑", "CLIP-I↑", "CLIP-T↑", "ΔCLIP-T [95% CI]", "Trunc%"],
             th_rows,
+        ))
+
+    if task_stratification:
+        lines.append("\n## 4c. Track H Local vs Global & Per-Task Stratified Quality\n")
+        reg_rows = [
+            [
+                r["model"], r["stage"], r["res"], r["k"], r["arm"], r["bucket"], str(r["n"]),
+                _fmt_float(r["lpips"], 3), _fmt_float(r["ssim"], 3),
+                _fmt_float(r["clip_d"], 4), _fmt_float(r["clip_t"], 4),
+                f"{r['delta_clip_t']:+.4f}" if r["delta_clip_t"] is not None else "-",
+            ]
+            for r in task_stratification if r["scope"] == "regime"
+        ]
+        if reg_rows:
+            lines.append("\n### Local (8 cats) vs Global (3 cats)\n")
+            lines.append(_md_table(
+                ["Model", "Stage", "Res", "k", "Arm", "Regime", "N", "LPIPS↓", "SSIM↑", "CLIP-D↑", "CLIP-T↑", "ΔCLIP-T"],
+                reg_rows,
+            ))
+        cat_rows = [
+            [
+                r["model"], r["stage"], r["res"], r["k"], r["arm"], r["bucket"], str(r["n"]),
+                _fmt_float(r["lpips"], 3), _fmt_float(r["ssim"], 3),
+                _fmt_float(r["clip_d"], 4), _fmt_float(r["clip_t"], 4),
+                f"{r['delta_clip_t']:+.4f}" if r["delta_clip_t"] is not None else "-",
+            ]
+            for r in task_stratification if r["scope"] == "category"
+        ]
+        if cat_rows:
+            lines.append("\n### Per-Category Breakdown\n")
+            lines.append(_md_table(
+                ["Model", "Stage", "Res", "k", "Arm", "Category", "N", "LPIPS↓", "SSIM↑", "CLIP-D↑", "CLIP-T↑", "ΔCLIP-T"],
+                cat_rows,
+            ))
+
+    if qwen_serial_parity:
+        lines.append("\n## 4d. Qwen SM90 Masked vs Serial Trajectory & Quality Parity\n")
+        qs_rows = [
+            [
+                r["res"], r["k"], r["arm"], str(r["n"]),
+                f"{r['exact_n']}/{r['n']}",
+                _fmt_float(r["lpips_vs_serial"], 4),
+                _fmt_float(r["ssim_vs_serial"], 4),
+                f"{r['trace_diverged']}/{r['trace_checked']}" if r["trace_checked"] else "-",
+                _fmt_float(r["first_div_step_median"], 1),
+            ]
+            for r in qwen_serial_parity
+        ]
+        lines.append(_md_table(
+            ["Res", "k", "Comparison", "N", "ExactPNG", "LPIPS_vs_Serial↓", "SSIM_vs_Serial↑", "TraceDiverged", "MedFirstDivStep"],
+            qs_rows,
         ))
 
     if (show_table1_coverage or discover_qwen_ablations) and (discovered_dirs or any(c.schema != "track_h_v5" for c in all_configs)):
@@ -3825,8 +4129,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--split-filter", default=None, help="Comma-separated Track H split filter (e.g. online_heldout).")
     p.add_argument("--arm-filter", default=None, help="Comma-separated Track H arm filter (e.g. online_kb,online_kb_b010).")
     p.add_argument("--discover-qwen-ablations", action="store_true", help="Also scan --data-root (depth<=2) for surviving Qwen ablation PNG directories (for Table 2 recovery).")
-    p.add_argument("--compute-lpips", action="store_true", help="Compute paired AlexNet LPIPS offline when summary LPIPS is missing.")
+    p.add_argument("--compute-lpips", action="store_true", help="Compute paired AlexNet LPIPS and SSIM offline when summary metrics are missing.")
     p.add_argument("--lpips-alex-weights", type=Path, default=None, help="Explicit local path to alexnet-owt-7be5be79.pth.")
+    p.add_argument("--stratify-tasks", action="store_true", help="Emit Local vs Global and per-category breakdown for Track H online_heldout runs.")
+    p.add_argument("--compare-qwen-serial", action="store_true", help="Compute pairwise LPIPS/SSIM and trace divergence for Qwen online_kb_masked vs online_serial.")
     p.add_argument("--limit-cases", type=int, default=None, help="Limit cases per config (for quick smoke validation).")
     p.add_argument("--include-debug", action="store_true", help="Include debug/smoke/dryrun directories in discovery.")
     p.add_argument("--output-dir", type=Path, default=Path("./table1_clip_report"), help="Directory to save Markdown and JSON reports.")
@@ -4052,6 +4358,13 @@ def main(argv: list[str] | None = None) -> int:
         meta_index=meta_index,
         limit_cases=args.limit_cases,
         lpips_scorer=lpips_scorer,
+        compute_ssim_exact=args.compute_lpips,
+    )
+    task_stratification = compute_track_h_task_stratification(scored_groups) if args.stratify_tasks else None
+    qwen_serial_parity = (
+        compute_qwen_masked_vs_serial_parity(all_configs, scored_groups=scored_groups, lpips_scorer=lpips_scorer)
+        if args.compare_qwen_serial
+        else None
     )
 
     parity_info: dict[str, Any] | None = None
@@ -4103,6 +4416,8 @@ def main(argv: list[str] | None = None) -> int:
         show_table1_coverage=show_table1_coverage,
         lpips_status=lpips_status,
         discover_qwen_ablations=args.discover_qwen_ablations,
+        task_stratification=task_stratification,
+        qwen_serial_parity=qwen_serial_parity,
     )
 
     (out_dir / "table1_clip_summary.md").write_text(md, encoding="utf-8")
@@ -4114,6 +4429,8 @@ def main(argv: list[str] | None = None) -> int:
         "cache_stats": cache_stats,
         "datasets": meta_index.dataset_status(),
         "discovered_dirs": [str(d) for d in discovered_dirs],
+        "track_h_task_stratification": task_stratification,
+        "qwen_masked_vs_serial": qwen_serial_parity,
         "groups": [
             {
                 "label": g.label,
@@ -4134,6 +4451,7 @@ def main(argv: list[str] | None = None) -> int:
                 "lpips": g.lpips,
                 "psnr": g.psnr if (g.psnr is None or math.isfinite(g.psnr)) else "inf",
                 "ssim": g.ssim,
+                "exact_images": g.exact_images,
                 "latency_s": g.latency_s,
                 "speedup": g.speedup,
                 "clip_i": g.clip_i,
@@ -4151,7 +4469,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.write_rows:
         all_rows = [
-            {k: v for k, v in r.items() if k != "text"}
+            {k: v for k, v in r.items() if k != "text" and not str(k).startswith("_")}
             for g in scored_groups
             for r in g.per_case_rows
         ]

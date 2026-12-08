@@ -190,6 +190,7 @@ class FluxKontextAccelerationConfig:
     sparseedit_paper_mode: str = "forward"
     sparseedit_paper_constant_weight: float = 0.0
     sparseedit_paper_random_seed: int = 110
+    sparseedit_late_random_start_step: int = 18
     sparseedit_avd_enabled: bool = False
     sparseedit_avd_cache_threshold: float = 0.010
     sparseedit_avd_max_reuse: int = 1
@@ -339,9 +340,18 @@ class FluxKontextAccelerationConfig:
                     "reverse",
                     "constant",
                     "random",
+                    "late_random",
                 }:
                     raise ValueError(
-                        "sparseedit_paper_mode must be 'forward', 'reverse', 'constant' or 'random'"
+                        "sparseedit_paper_mode must be 'forward', 'reverse', 'constant', 'random' or 'late_random'"
+                    )
+                if (
+                    isinstance(self.sparseedit_late_random_start_step, bool)
+                    or not isinstance(self.sparseedit_late_random_start_step, int)
+                    or not 0 <= self.sparseedit_late_random_start_step < self.num_inference_steps
+                ):
+                    raise ValueError(
+                        "sparseedit_late_random_start_step must be an integer in [0, num_inference_steps)"
                     )
                 if (
                     isinstance(self.sparseedit_paper_random_seed, bool)
@@ -893,6 +903,9 @@ class FluxKontextAccelerationConfig:
                 resolved("sparseedit_paper_constant_weight", 0.0)
             ),
             sparseedit_paper_random_seed=resolved("sparseedit_paper_random_seed", 110),
+            sparseedit_late_random_start_step=int(
+                resolved("sparseedit_late_random_start_step", 18)
+            ),
             sparseedit_avd_enabled=bool(resolved("sparseedit_avd_enabled", False)),
             sparseedit_avd_cache_threshold=float(
                 resolved("sparseedit_avd_cache_threshold", 0.010)

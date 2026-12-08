@@ -164,20 +164,35 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 @contextmanager
 def flux_step_profiler_context(step: int, label: str = ""):
-    """Opt-in context manager profiling one FLUX step when env vars are set."""
+    """Opt-in context manager profiling or NCU-gating one FLUX step when env vars are set."""
     global _PROFILE_SEQ
 
+    ncu_step_env = os.environ.get("SPARSEEDIT_NCU_STEP", "").strip()
     profile_step_env = os.environ.get("SPARSEEDIT_PROFILE_STEP", "").strip()
     profile_dir_env = os.environ.get("SPARSEEDIT_PROFILE_DIR", "").strip()
-    if not profile_step_env or not profile_dir_env or int(step) != int(profile_step_env):
+    want_ncu = bool(ncu_step_env) and int(step) == int(ncu_step_env)
+    want_prof = bool(profile_step_env and profile_dir_env) and int(step) == int(profile_step_env)
+    if not want_ncu and not want_prof:
         yield None
         return
 
     import torch
 
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    if want_ncu and not want_prof:
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStart()
+        try:
+            yield None
+        finally:
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+                torch.cuda.cudart().cudaProfilerStop()
+        return
+
     _PROFILE_SEQ += 1
     seq = _PROFILE_SEQ
-    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     activities = [torch.profiler.ProfilerActivity.CPU]
     if device.type == "cuda":
         activities.append(torch.profiler.ProfilerActivity.CUDA)

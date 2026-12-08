@@ -128,13 +128,54 @@ def _pack_mask(mask: torch.Tensor) -> str:
     return base64.b64encode(packed.tobytes()).decode("ascii")
 
 
-def _weight_for_step(config, *, flow_time: float, warmup_flow_time: float) -> float:
+def _is_random_step(config, step: int) -> bool:
+    return config.sparseedit_paper_mode == "random" or (
+        config.sparseedit_paper_mode == "late_random"
+        and step >= config.sparseedit_late_random_start_step
+    )
+
+
+def _weight_for_step(config, *, step: int, flow_time: float, warmup_flow_time: float) -> float:
+    mode = config.sparseedit_paper_mode
+    if mode == "late_random":
+        mode = "random" if step >= config.sparseedit_late_random_start_step else "forward"
     return paper_local_weight(
-        config.sparseedit_paper_mode,
+        mode,
         flow_time=flow_time,
         warmup_flow_time=warmup_flow_time,
         constant_weight=config.sparseedit_paper_constant_weight,
     )
+
+
+def _priority_distribution_stats(
+    priority: torch.Tensor,
+    active_indices: torch.Tensor,
+) -> dict[str, float]:
+    vals = priority.detach().to(device="cpu", dtype=torch.float32).reshape(-1)
+    n = int(vals.numel())
+    k = int(active_indices.numel())
+    std = float(vals.std(unbiased=False).item()) if n > 0 else 0.0
+    pos = (vals - vals.min()).clamp_min(0.0) if n > 0 else vals
+    total = float(pos.sum().item()) if n > 0 else 0.0
+    idx = active_indices.detach().to(device="cpu", dtype=torch.long).reshape(-1)
+    if total > 0.0 and n > 1:
+        probs = (pos / total).clamp_min(1e-12)
+        entropy_norm = float((-(probs * probs.log()).sum() / math.log(n)).item())
+        topk_mass = float(pos.index_select(0, idx).sum().item() / total)
+    else:
+        entropy_norm = 1.0
+        topk_mass = (k / n) if n > 0 else 0.0
+    if 0 < k < n:
+        sorted_vals = torch.sort(vals, descending=True).values
+        boundary_margin = float((sorted_vals[k - 1] - sorted_vals[k]).item())
+    else:
+        boundary_margin = 0.0
+    return {
+        "std": std,
+        "entropy_norm": entropy_norm,
+        "topk_mass": topk_mass,
+        "boundary_margin": boundary_margin,
+    }
 
 
 def _transformer_kv_shape(pipeline: Any) -> tuple[int, int]:
@@ -1336,9 +1377,14 @@ def _diffuse_sparseedit_paper_original(
     request_succeeded = False
     prewarm_done = startup_metadata is not None
     prewarm_metadata = startup_metadata
-    profile_step_env = os.environ.get("SPARSEEDIT_PROFILE_STEP")
-    profile_dir_env = os.environ.get("SPARSEEDIT_PROFILE_DIR")
-    profile_target_step = int(profile_step_env) if (profile_step_env and profile_dir_env) else None
+    profile_step_env = (os.environ.get("SPARSEEDIT_PROFILE_STEP") or "").strip()
+    profile_dir_env = (os.environ.get("SPARSEEDIT_PROFILE_DIR") or "").strip()
+    ncu_step_env = (os.environ.get("SPARSEEDIT_NCU_STEP") or "").strip()
+    profile_target_step = (
+        int(profile_step_env)
+        if (profile_step_env and profile_dir_env)
+        else (int(ncu_step_env) if ncu_step_env else None)
+    )
     step_profiler_cm = None
     try:
         with pipeline.progress_bar(total=len(timesteps)) as progress:
@@ -1517,6 +1563,7 @@ def _diffuse_sparseedit_paper_original(
                     if step < warmup
                     else _weight_for_step(
                         config,
+                        step=step,
                         flow_time=flow_time,
                         warmup_flow_time=warmup_flow_time,
                     )
@@ -1574,7 +1621,7 @@ def _diffuse_sparseedit_paper_original(
                     elif online_trace is not None:
                         indices = online_masks[step]
                         active_mask = _mask_from_indices(indices, count)
-                    elif config.sparseedit_paper_mode == "random":
+                    elif _is_random_step(config, step):
                         active_mask, priority, indices = select_random_tokens(
                             batch=1,
                             count=count,
@@ -2494,7 +2541,19 @@ def _diffuse_sparseedit_paper_original(
             )
 
     records: list[dict[str, Any]] = []
+    priority_stats_by_step: dict[str, dict[str, float]] = {}
     for item in pending:
+        if (
+            collect_trace
+            and not online_enabled
+            and not item.dense
+            and item.priority is not None
+            and item.indices is not None
+            and not _is_random_step(config, item.step)
+        ):
+            priority_stats_by_step[str(item.step)] = _priority_distribution_stats(
+                item.priority, item.indices
+            )
         record: dict[str, Any] = {
             "step": item.step,
             "phase": item.phase,
@@ -2686,21 +2745,46 @@ def _diffuse_sparseedit_paper_original(
             "active_token_count": active_count,
             "grid_height": grid_height,
             "grid_width": grid_width,
-            "selector": "uniform_exact_k"
-            if config.sparseedit_paper_mode == "random"
-            else "paper_velocity_history",
+            "selector": (
+                "uniform_exact_k"
+                if config.sparseedit_paper_mode == "random"
+                else (
+                    "hybrid_forward_late_random"
+                    if config.sparseedit_paper_mode == "late_random"
+                    else "paper_velocity_history"
+                )
+            ),
             "selector_mode": config.sparseedit_paper_mode,
             "selector_constant_weight": config.sparseedit_paper_constant_weight,
             "selector_random_seed": config.sparseedit_paper_random_seed,
-            "base_score": "owned_seed_step_permutation_rank"
-            if config.sparseedit_paper_mode == "random"
-            else "normalize(||v[i-1]-v[i-2]||_2 * (1 + 0.5 * age))",
-            "local_score": "not_used"
-            if config.sparseedit_paper_mode == "random"
-            else "centered_in_grid_5x5_mean_of_normalized_base",
-            "priority": "random_permutation_rank"
-            if config.sparseedit_paper_mode == "random"
-            else "(1 - local_weight) * base + local_weight * local",
+            "selector_late_random_start_step": config.sparseedit_late_random_start_step,
+            "base_score": (
+                "owned_seed_step_permutation_rank"
+                if config.sparseedit_paper_mode == "random"
+                else (
+                    f"normalize(||v[i-1]-v[i-2]||_2 * (1 + 0.5 * age)); random_from_step_{config.sparseedit_late_random_start_step}"
+                    if config.sparseedit_paper_mode == "late_random"
+                    else "normalize(||v[i-1]-v[i-2]||_2 * (1 + 0.5 * age))"
+                )
+            ),
+            "local_score": (
+                "not_used"
+                if config.sparseedit_paper_mode == "random"
+                else (
+                    f"centered_in_grid_5x5_mean_before_step_{config.sparseedit_late_random_start_step}"
+                    if config.sparseedit_paper_mode == "late_random"
+                    else "centered_in_grid_5x5_mean_of_normalized_base"
+                )
+            ),
+            "priority": (
+                "random_permutation_rank"
+                if config.sparseedit_paper_mode == "random"
+                else (
+                    f"forward_before_step_{config.sparseedit_late_random_start_step}_else_random"
+                    if config.sparseedit_paper_mode == "late_random"
+                    else "(1 - local_weight) * base + local_weight * local"
+                )
+            ),
             "flow_time_source": "pipeline.scheduler.sigmas[step]",
             "tie_break": "stable_lower_grid_index",
             "velocity_history": "two_preceding_complete_scheduler_velocities",
@@ -2900,6 +2984,8 @@ def _diffuse_sparseedit_paper_original(
     if trace_payload is not None:
         metadata["fixed_mask_trace"] = trace_payload
         metadata["fixed_mask_trace_sha256"] = trace_sha
+    if priority_stats_by_step:
+        metadata["priority_stats_by_step"] = priority_stats_by_step
     return latents, metadata
 
 

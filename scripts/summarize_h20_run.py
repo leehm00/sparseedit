@@ -709,6 +709,7 @@ def _summarize_h5(run_dir: Path) -> tuple[dict, str]:
         f"- status: `{comp.get('status')}` | arms: `{comp.get('arms')}`",
     ]
     parsed: dict[str, dict[str, float]] = {}
+    kernel_counts: dict[str, int] = {}
     for arm in sorted((comp.get("arms") or {}).keys()):
         csv_path = run_dir / "H5" / arm / "metrics.csv"
         if not csv_path.is_file():
@@ -723,15 +724,46 @@ def _summarize_h5(run_dir: Path) -> tuple[dict, str]:
                 if not m_name or not m_val:
                     continue
                 try:
-                    metric_totals[m_name].append(float(str(m_val).replace(",", "")))
+                    num_val = float(str(m_val).replace(",", ""))
                 except ValueError:
                     continue
+                unit = str(row.get("Metric Unit") or "").strip().lower()
+                if m_name.endswith(".sum") and "byte" in unit:
+                    if unit.startswith("k"):
+                        num_val *= 1024.0
+                    elif unit.startswith("m"):
+                        num_val *= 1024.0 ** 2
+                    elif unit.startswith("g"):
+                        num_val *= 1024.0 ** 3
+                metric_totals[m_name].append(num_val)
         if metric_totals:
             parsed[arm] = {k: sum(v) if k.endswith(".sum") else mean(v) for k, v in metric_totals.items()}
+            kernel_counts[arm] = max(len(v) for v in metric_totals.values())
     if parsed:
+        summary_rows = []
+        for arm in sorted(parsed.keys()):
+            m = parsed[arm]
+            rd_b = m.get("dram__bytes_read.sum")
+            wr_b = m.get("dram__bytes_write.sum")
+            tot_b = (rd_b + wr_b) if (rd_b is not None and wr_b is not None) else None
+            tc_pct = m.get("sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed")
+            sm_pct = m.get("sm__cycles_active.avg.pct_of_peak_sustained_elapsed")
+            summary_rows.append([
+                arm,
+                str(kernel_counts.get(arm, "-")),
+                _fmt_num(rd_b / GIB if rd_b is not None else None, 3),
+                _fmt_num(wr_b / GIB if wr_b is not None else None, 3),
+                _fmt_num(tot_b / GIB if tot_b is not None else None, 3),
+                _fmt_num(tc_pct, 2),
+                _fmt_num(sm_pct, 2),
+            ])
+        lines.append("\n### 7.1 Hardware Counter Rollup (Step 10)\n" + _md_table(
+            ["arm", "kernels", "dram_rd_GiB", "dram_wr_GiB", "dram_tot_GiB", "tc_active%", "sm_active%"],
+            summary_rows,
+        ))
         m_rows = [[arm, metric, _fmt_num(val, 2)] for arm, metrics in parsed.items() for metric, val in sorted(metrics.items())]
-        lines.append("\n" + _md_table(["arm", "metric", "value"], m_rows))
-    return {"completion": comp, "parsed_metrics": parsed}, "\n".join(lines) + "\n"
+        lines.append("\n### 7.2 Raw Aggregated Counters\n" + _md_table(["arm", "metric", "value"], m_rows))
+    return {"completion": comp, "parsed_metrics": parsed, "kernel_counts": kernel_counts}, "\n".join(lines) + "\n"
 
 
 KNOWN_TASK_TYPES = (
@@ -742,11 +774,21 @@ KNOWN_TASK_TYPES = (
     "ps_human",
     "style_change",
     "subject-add",
+    "subject_add",
     "subject-remove",
+    "subject_remove",
     "subject-replace",
+    "subject_replace",
     "text_change",
     "tone_transfer",
 )
+
+
+GLOBAL_TASK_TYPES = frozenset({
+    "background_change",
+    "style_change",
+    "tone_transfer",
+})
 
 
 def _extract_task_type(case_tag: str) -> str:
@@ -763,61 +805,75 @@ def _summarize_task_stratification(
     *,
     enable_psnr: bool,
 ) -> tuple[dict, str]:
-    """Summarize held-out arms stratified across the 11 GEdit-Bench edit task types."""
+    """Summarize held-out arms by Local vs Global regime and across the 11 GEdit-Bench edit task types."""
     out_data: dict[str, Any] = {}
     lines: list[str] = []
+    rollup_headers = ["label", "res", "arm", "regime", "n", "med_ms", "ref_ms", "spd/dense", "quality_vs_ref"]
+    rollup_rows: list[list[str]] = []
     headers = ["label", "res", "arm", "task_type", "n", "med_ms", "ref_ms", "spd/dense", "quality_vs_ref"]
     table_rows: list[list[str]] = []
+
+    def _build_entry(label_s: str, side: int, arm: str, bucket_name: str, grp: list[dict], exact_ref: dict, fb_ref: dict) -> dict:
+        walls = [float(r["request_wall_ms"]) for r in grp if r.get("request_wall_ms") is not None]
+        pairs: list[tuple[dict, dict]] = []
+        for r in grp:
+            key = (int(r["resolution"]), str(r["split"]), round(float(r["ratio"]), 6), str(r["source_id"]), int(r.get("repetition", 0)))
+            ref = exact_ref.get(key) or fb_ref.get((int(r["resolution"]), str(r["split"]), str(r["source_id"]), int(r.get("repetition", 0))))
+            if ref is not None and ref is not r:
+                pairs.append((ref, r))
+        ref_walls = [float(ref["request_wall_ms"]) for ref, _ in pairs if ref.get("request_wall_ms")]
+        speedups = [
+            float(ref["request_wall_ms"]) / float(r["request_wall_ms"])
+            for ref, r in pairs if ref.get("request_wall_ms") and r.get("request_wall_ms")
+        ]
+        qual = _image_pair_metrics(pairs, enable_psnr=enable_psnr)
+        return {
+            "label": label_s,
+            "resolution": side,
+            "arm": arm,
+            "task_type": bucket_name,
+            "n": len(grp),
+            "median_ms": median(walls) if walls else None,
+            "ref_median_ms": median(ref_walls) if ref_walls else None,
+            "speedup_median": median(speedups) if speedups else None,
+            "quality": qual,
+        }
 
     for label, rows, exact_ref, fb_ref in entries:
         heldout = [r for r in rows if str(r.get("split")) == "online_heldout" and r.get("arm") != "dense"]
         if not heldout:
             continue
+        reg_grouped: dict[tuple[int, str, str], list[dict]] = defaultdict(list)
         grouped: dict[tuple[int, str, str], list[dict]] = defaultdict(list)
         for r in heldout:
-            grouped[(int(r["resolution"]), str(r["arm"]), _extract_task_type(r.get("case_tag", "")))].append(r)
+            tt = _extract_task_type(r.get("case_tag", ""))
+            regime = "Global (3 cats)" if tt in GLOBAL_TASK_TYPES else "Local (8 cats)"
+            reg_grouped[(int(r["resolution"]), str(r["arm"]), regime)].append(r)
+            grouped[(int(r["resolution"]), str(r["arm"]), tt)].append(r)
+
+        for (side, arm, regime), grp in sorted(reg_grouped.items()):
+            entry = _build_entry(label, side, arm, regime, grp, exact_ref, fb_ref)
+            rollup_rows.append([
+                label, str(side), arm, regime, str(len(grp)),
+                _fmt_num(entry["median_ms"], 1), _fmt_num(entry["ref_median_ms"], 1),
+                _fmt_num(entry["speedup_median"], 2), _format_quality_cell(entry["quality"]),
+            ])
 
         arm_entries: list[dict] = []
         for (side, arm, task_type), grp in sorted(grouped.items()):
-            walls = [float(r["request_wall_ms"]) for r in grp if r.get("request_wall_ms") is not None]
-            pairs: list[tuple[dict, dict]] = []
-            for r in grp:
-                key = (int(r["resolution"]), str(r["split"]), round(float(r["ratio"]), 6), str(r["source_id"]), int(r.get("repetition", 0)))
-                ref = exact_ref.get(key) or fb_ref.get((int(r["resolution"]), str(r["split"]), str(r["source_id"]), int(r.get("repetition", 0))))
-                if ref is not None and ref is not r:
-                    pairs.append((ref, r))
-            ref_walls = [float(ref["request_wall_ms"]) for ref, _ in pairs if ref.get("request_wall_ms")]
-            speedups = [
-                float(ref["request_wall_ms"]) / float(r["request_wall_ms"])
-                for ref, r in pairs if ref.get("request_wall_ms") and r.get("request_wall_ms")
-            ]
-            qual = _image_pair_metrics(pairs, enable_psnr=enable_psnr)
-            entry = {
-                "resolution": side,
-                "arm": arm,
-                "task_type": task_type,
-                "n": len(grp),
-                "median_ms": median(walls) if walls else None,
-                "ref_median_ms": median(ref_walls) if ref_walls else None,
-                "speedup_median": median(speedups) if speedups else None,
-                "quality": qual,
-            }
+            entry = _build_entry(label, side, arm, task_type, grp, exact_ref, fb_ref)
             arm_entries.append(entry)
             table_rows.append([
-                label,
-                str(side),
-                arm,
-                task_type,
-                str(len(grp)),
-                _fmt_num(entry["median_ms"], 1),
-                _fmt_num(entry["ref_median_ms"], 1),
-                _fmt_num(entry["speedup_median"], 2),
-                _format_quality_cell(qual),
+                label, str(side), arm, task_type, str(len(grp)),
+                _fmt_num(entry["median_ms"], 1), _fmt_num(entry["ref_median_ms"], 1),
+                _fmt_num(entry["speedup_median"], 2), _format_quality_cell(entry["quality"]),
             ])
         out_data[label] = arm_entries
 
+    if rollup_rows:
+        lines.append("#### Local (8 cats) vs Global (3 cats) Rollup\n" + _md_table(rollup_headers, rollup_rows))
     if table_rows:
-        lines.append(_md_table(headers, table_rows))
+        lines.append("#### By Task Category\n" + _md_table(headers, table_rows))
     else:
         lines.append("_(no online_heldout task-type data found)_\n")
     return out_data, "\n".join(lines) + "\n"
@@ -1335,9 +1391,30 @@ def _summarize_h9(
     def _model_tag(row: dict) -> str:
         arm = str(row.get("arm") or "").lower()
         png = str(row.get("png") or "").lower()
-        if "longcat" in png or (arm.startswith("online_kb_b") and not arm.endswith("_masked") and "qwen" not in png):
+        spl = str(row.get("split") or "").lower()
+        if (
+            "longcat" in png
+            or "warm_longcat" in spl
+            or arm in ("sparse_graph_cold", "sparse_graph_hot", "sparse_graph", "sparse_graph_sidestream")
+            or (arm == "ready" and ("longcat" in png or "longcat" in spl))
+            or (arm.startswith("online_kb_b") and not arm.endswith("_masked") and "qwen" not in png)
+        ):
             return "longcat"
-        if "qwen" in png or arm.endswith("_masked"):
+        if (
+            "qwen" in png
+            or "qwen" in spl
+            or "trajectory" in spl
+            or arm.endswith("_masked")
+            or arm in (
+                "masked_joint_cfg_b2",
+                "masked_eager",
+                "masked_graph",
+                "forced_masked_eager",
+                "forced_masked_graph",
+                "b1_eager",
+                "serial_graph",
+            )
+        ):
             return "qwen"
         return "flux"
 
@@ -1361,7 +1438,10 @@ def _summarize_h9(
         return out_rows
 
     # 9.1 LongCat 1024px Budget Calibration
-    lc_h9 = [r for r in rows if _model_tag(r) == "longcat"]
+    lc_h9 = [
+        r for r in rows
+        if _model_tag(r) == "longcat" and not str(r.get("split") or "").startswith("warm_longcat")
+    ]
     if lc_h9:
         lc_ref = [
             r for r in ref_h3_rows
@@ -1379,16 +1459,21 @@ def _summarize_h9(
             strat_entries.append(("H9_LongCat_1024", lc_held, h3_dense_ex, h3_dense_fb))
 
     # 9.2 Qwen 1024px Masked Budget Calibration
-    qw_h9 = [r for r in rows if _model_tag(r) == "qwen"]
-    if qw_h9:
-        qw_splits = {str(x.get("split")) for x in qw_h9}
+    qw_budget_h9 = [
+        r for r in rows
+        if _model_tag(r) == "qwen"
+        and str(r.get("split") or "") not in ("fixed_indep6", "h9_trajectory_masked")
+        and str(r.get("arm") or "") != "masked_joint_cfg_b2"
+    ]
+    if qw_budget_h9:
+        qw_splits = {str(x.get("split")) for x in qw_budget_h9}
         qw_ref = [
             r for r in (ref_h8_rows + ref_h1_rows)
             if int(r.get("resolution", 0)) == 1024
             and str(r.get("split")) in qw_splits
             and str(r.get("arm")) in ("dense", "online_kb_masked", "online_kb")
         ]
-        combined_qw = _dedup_rows(qw_h9 + qw_ref)
+        combined_qw = _dedup_rows(qw_budget_h9 + qw_ref)
         qw_sum = _summarize_request_groups(combined_qw, ref_lookup_exact=h1_dense_ex, ref_lookup_fallback=h1_dense_fb, enable_psnr=enable_psnr)
         lines.append("### 9.2 Qwen 1024px Masked Budget Calibration\n")
         lines.append(_render_request_table(combined_qw, qw_sum, ref_label="dense"))
@@ -1398,7 +1483,11 @@ def _summarize_h9(
             strat_entries.append(("H9_Qwen_1024", qw_held, h1_dense_ex, h1_dense_fb))
 
     # 9.3 FLUX 1024px & 768px External Baselines & Pareto
-    fl_h9 = [r for r in rows if _model_tag(r) == "flux"]
+    late_sel_arms = {"forward_diag", "late_random_110"}
+    fl_h9 = [
+        r for r in rows
+        if _model_tag(r) == "flux" and str(r.get("arm") or "") not in late_sel_arms
+    ]
     if fl_h9:
         fl_res = {int(r.get("resolution", 0)) for r in fl_h9}
         fl_splits = {str(r.get("split")) for r in fl_h9}
@@ -1423,10 +1512,173 @@ def _summarize_h9(
             if side_held:
                 strat_entries.append((tag, side_held, h2_dense_ex, h2_dense_fb))
 
-    # 9.4 Per-Task-Type Stratified Breakdown
+    # 9.4 Qwen SM90 Fixed Cohort (indep6) & Dual-Lane Trajectory (768px & 1024px)
+    qw_indep_h9 = [
+        r for r in rows
+        if _model_tag(r) == "qwen" and (
+            str(r.get("split") or "") == "fixed_indep6"
+            or (str(r.get("arm") or "") == "masked_joint_cfg_b2" and str(r.get("split") or "") == "cal3")
+        )
+    ]
+    traj_files = _find_json_files(run_dir, "H9", "trajectory_masked.json")
+    qw_traj_rows = [r for r in rows if _model_tag(r) == "qwen" and str(r.get("split") or "") == "h9_trajectory_masked"]
+    if qw_indep_h9 or traj_files or qw_traj_rows:
+        lines.append("### 9.4 Qwen SM90 Fixed Cohort (indep6) & Dual-Lane Trajectory (768px & 1024px)\n")
+        if qw_indep_h9:
+            indep_splits = {str(x.get("split")) for x in qw_indep_h9}
+            indep_res = {int(x.get("resolution", 0)) for x in qw_indep_h9}
+            indep_ref = [
+                r for r in ref_h1_rows
+                if int(r.get("resolution", 0)) in indep_res
+                and str(r.get("split")) in indep_splits
+                and round(100 * float(r.get("ratio", 0.0))) == 20
+                and str(r.get("arm")) in ("dense", "ready", "cond_persist_b1", "varlen_joint_cfg_b2")
+            ]
+            comb_indep = _dedup_rows(qw_indep_h9 + indep_ref)
+            indep_sum = _summarize_request_groups(comb_indep, ref_lookup_exact=h1_dense_ex, ref_lookup_fallback=h1_dense_fb, enable_psnr=enable_psnr)
+            lines.append("#### Fixed Cohort (indep6 / cal3 SM90 vs SM80)\n" + _render_request_table(comb_indep, indep_sum, ref_label="dense"))
+            out_data["H9_qwen_fixed_indep6"] = indep_sum
+        if traj_files:
+            t_rows: list[list[str]] = []
+            for _sname, tdata in traj_files:
+                side_t = str(tdata.get("resolution", "-"))
+                agg = tdata.get("aggregate") or {}
+                for arm_k in (
+                    "b1_eager", "serial_graph", "b1_decision_terminal_b2_masked",
+                    "masked_eager", "masked_graph", "forced_masked_eager", "forced_masked_graph",
+                ):
+                    if arm_k not in agg:
+                        continue
+                    a_s = agg[arm_k]
+                    t_rows.append([
+                        side_t, arm_k, str(a_s.get("n", "-")),
+                        "ref" if arm_k == "b1_eager" else f"{a_s.get('trace_equal_count', 0)}/{a_s.get('n', 0)}",
+                        "ref" if arm_k == "b1_eager" else f"{a_s.get('exact_sha_count', 0)}/{a_s.get('n', 0)}",
+                        _fmt_num(a_s.get("mean_wall_ms"), 1),
+                        _fmt_num(a_s.get("mean_sparse_step_ms"), 1),
+                        "1.00" if arm_k == "b1_eager" else _fmt_num(a_s.get("mean_speedup_vs_b1_eager"), 3),
+                    ])
+                mg_tb2 = agg.get("masked_graph_vs_terminal_b2") or {}
+                if mg_tb2:
+                    t_rows.append([
+                        side_t, "masked_graph / terminal_b2", str(mg_tb2.get("n", "-")), "-", "-",
+                        "-", _fmt_num(mg_tb2.get("mean_sparse_step_speedup"), 2),
+                        _fmt_num(mg_tb2.get("mean_wall_speedup"), 3),
+                    ])
+            if t_rows:
+                lines.append("#### Dual-Lane SM90 Masked Trajectory Consistency\n" + _md_table(
+                    ["res", "arm", "n", "trace_eq", "exact_sha", "wall_ms", "sparse_ms", "spd/ref"],
+                    t_rows,
+                ))
+            out_data["H9_qwen_trajectory_masked"] = traj_files
+
+    # 9.5 FLUX 768px Late-Random Selector & Priority Score Concentration
+    late_rows = [r for r in rows if str(r.get("arm") or "") in late_sel_arms]
+    late_conn_files = _find_json_files(run_dir, "H9", "connectivity_per_step.json")
+    score_stat_files = _find_json_files(run_dir, "H9", "score_stats.json")
+    if late_rows or score_stat_files:
+        lines.append("### 9.5 FLUX 768px Late-Random Selector & Priority Score Concentration\n")
+        if late_rows:
+            l_ref = [
+                r for r in ref_h2_rows
+                if int(r.get("resolution", 0)) == 768
+                and str(r.get("split")) in {str(x.get("split")) for x in late_rows}
+                and str(r.get("arm")) == "dense"
+            ]
+            comb_late = _dedup_rows(late_rows + l_ref)
+            late_sum = _summarize_request_groups(comb_late, ref_lookup_exact=h2_dense_ex, ref_lookup_fallback=h2_dense_fb, enable_psnr=enable_psnr)
+            lines.append(_render_request_table(comb_late, late_sum, ref_label="dense"))
+            out_data["H9_selector_late"] = late_sum
+        if late_conn_files:
+            all_cc: list[dict] = []
+            for _sname, obs in late_conn_files:
+                if isinstance(obs, list):
+                    all_cc.extend(obs)
+            if all_cc:
+                target_sp = "online_heldout" if any(o.get("split") == "online_heldout" for o in all_cc) else "cal3"
+                stage_buckets = (
+                    ("early_8_13", set(range(8, 14))),
+                    ("mid_14_22", set(range(14, 23))),
+                    ("late_24_27", set(range(24, 28))),
+                    ("all_sparse", set(range(8, 28))),
+                )
+                cc_rows = []
+                for sel_name in sorted({o.get("selector", "") for o in all_cc}):
+                    arm_obs = [o for o in all_cc if o.get("split") == target_sp and o.get("selector") == sel_name]
+                    if not arm_obs:
+                        continue
+                    rc = [target_sp, sel_name]
+                    for _, steps in stage_buckets:
+                        vals = [int(o["components"]) for o in arm_obs if int(o["step"]) in steps]
+                        if vals:
+                            q25, med, q75 = (_percentile([float(v) for v in vals], p) for p in (25.0, 50.0, 75.0))
+                            rc.append(f"{med:.1f} ({(q75 - q25):.1f})")
+                        else:
+                            rc.append("-")
+                    cc_rows.append(rc)
+                if cc_rows:
+                    lines.append("#### Late-Random vs Forward 4-Connected Components median (IQR)\n" + _md_table(
+                        ["split", "selector", "early_8_13", "mid_14_22", "late_24_27", "all_sparse"],
+                        cc_rows,
+                    ))
+        if score_stat_files:
+            st_rows = []
+            for _sname, sdata in score_stat_files:
+                for g_row in sdata.get("groups") or []:
+                    st_rows.append([
+                        str(g_row.get("split", "-")),
+                        str(g_row.get("arm", "-")),
+                        str(g_row.get("bucket", "-")),
+                        str(g_row.get("n", "-")),
+                        _fmt_num(g_row.get("std_mean"), 4),
+                        _fmt_num(g_row.get("entropy_norm_mean"), 4),
+                        _fmt_num(g_row.get("topk_mass_mean"), 4),
+                        _fmt_num(g_row.get("boundary_margin_mean"), 5),
+                    ])
+            if st_rows:
+                lines.append("#### FP32 Selector Priority Score Concentration\n" + _md_table(
+                    ["split", "arm", "bucket", "n", "std", "entropy_norm", "topk_mass", "margin"],
+                    st_rows,
+                ))
+            out_data["H9_score_stats"] = score_stat_files
+
+    # 9.6 LongCat 1024px Warm Graph Session Replay
+    lc_warm_rows = [r for r in rows if str(r.get("split") or "").startswith("warm_longcat")]
+    h9_sessions = [s for s in _load_stage_sessions(run_dir, "H9") if s.get("model") == "longcat"]
+    if lc_warm_rows or h9_sessions:
+        lines.append("### 9.6 LongCat 1024px Warm Graph Session Replay\n")
+        if h9_sessions:
+            sess_rows = []
+            for s in h9_sessions:
+                sess_rows.append([
+                    str(s.get("resolution", 1024)),
+                    str(s.get("arm", "sparse_graph")),
+                    str(s.get("case_tag", "-")),
+                    _fmt_num(s.get("dense_request_wall_ms"), 1),
+                    _fmt_num(s.get("eager_request_wall_ms"), 1),
+                    _fmt_num(s.get("cold_request_wall_ms"), 1),
+                    _fmt_num(s.get("steady_request_wall_ms"), 1),
+                    _fmt_num(s.get("capture_ms"), 1),
+                    _fmt_num(s.get("steady_speedup_vs_dense"), 2),
+                    str(s.get("r_star") if s.get("r_star") is not None else "-"),
+                    str(s.get("measured_r_star") if s.get("measured_r_star") is not None else "-"),
+                    "Y" if s.get("bit_exact") else "N",
+                ])
+            lines.append(_md_table(
+                ["res", "arm", "case", "dense_ms", "ready_ms", "cold_ms", "hot_ms", "cap_ms", "hot_spd/dense", "r*", "meas_r*", "bit_exact"],
+                sess_rows,
+            ))
+            out_data["H9_longcat_warm_sessions"] = h9_sessions
+        if lc_warm_rows:
+            w_ex, w_fb = _build_dense_lookups(lc_warm_rows, ref_arms=("dense",))
+            w_sum = _summarize_request_groups(lc_warm_rows, ref_lookup_exact=w_ex, ref_lookup_fallback=w_fb, enable_psnr=enable_psnr)
+            lines.append(_render_request_table(lc_warm_rows, w_sum, ref_label="dense"))
+            out_data["H9_longcat_warm_requests"] = w_sum
+
+    # 9.7 Per-Task-Type Stratified Breakdown
     if strat_entries:
         strat_data, strat_md = _summarize_task_stratification(strat_entries, enable_psnr=enable_psnr)
-        lines.append("### 9.4 Per-Task-Type Stratified Breakdown (GEdit-Bench 11 Categories)\n" + strat_md)
+        lines.append("### 9.7 Per-Task-Type Stratified Breakdown (GEdit-Bench 11 Categories)\n" + strat_md)
         out_data["H9_task_stratification"] = strat_data
 
     return out_data, "\n".join(lines) + "\n"

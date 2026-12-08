@@ -615,16 +615,17 @@ def run_flux_case(
         ]})
     timing = metadata["timing"]
     capture_steps = set(timing.get("capture_step_indices", ()))
-    if batched_check and not capture_steps:
+    if not capture_steps:
         capture_steps = {i for i, row in enumerate(steps) if row.get("graph_captured")}
     values = [1000 * val for val in timing["step_forward_device_seconds"]]
-    if batched_check and not capture_steps and any(
-        branch.get("warmup_trials") for branch in metadata["run_config"]["graph"]["branches"].values()
-    ):
+    cfg = metadata["run_config"]
+    graph = cfg.get("graph")
+    if not capture_steps and isinstance(graph, dict) and any(
+        branch.get("warmup_trials") for branch in (graph.get("branches") or {}).values()
+    ) and "sparse" in actions:
         capture_steps = {actions.index("sparse")}
     stats = native_stats(metadata, actions, values, capture_steps=capture_steps)
     stats.update(memory)
-    cfg = metadata["run_config"]
     if trace:
         expected = read(trace)
         if [(row["phase"], row.get("indices")) for row in steps] != [
@@ -632,7 +633,6 @@ def run_flux_case(
         ]:
             raise ValueError("FLUX fixed trace changed")
     if batched_check:
-        graph = cfg["graph"]
         if graph["cfg_execution"] != "batched" or graph["total_replays"] != stats["sparse_steps"]:
             raise ValueError(
                 f"FLUX Joint-CFG graph scope differs: cfg={graph['cfg_execution']!r}, "
@@ -645,11 +645,17 @@ def run_flux_case(
         branches = tuple(graph["branches"].values())
         if not graph["template_reuse"]["pool"]["shared_graph_pool"]:
             raise ValueError("FLUX did not bind the shared graph pool")
-        reuse = [1000 * val for val in timing["reuse_device_seconds"]]
+    if batched_check or (isinstance(graph, dict) and graph.get("branches")):
+        branches = tuple(graph["branches"].values())
+        reuse = [1000 * val for val in timing.get("reuse_device_seconds", ())]
         capture_ms = 1000 * sum(b.get("preparation_seconds", 0) for b in branches)
         trials = sum(b.get("warmup_trials", 0) for b in branches)
         by_step = dict(zip((i for i, action in enumerate(actions) if action != "reuse"), values))
-        capture_in_forward = sum(max(0, by_step[step] - stats["sparse_step_ms"]) for step in capture_steps)
+        capture_in_forward = (
+            sum(max(0, by_step[step] - stats["sparse_step_ms"]) for step in capture_steps if step in by_step)
+            if stats["sparse_step_ms"] is not None
+            else 0
+        )
         overhead = max(0, wall - stats["computed_forward_ms"] - sum(reuse)
                        - max(0, capture_ms - capture_in_forward))
         stats.update(
@@ -657,6 +663,9 @@ def run_flux_case(
             capture_wall_ms=capture_ms,
             reuse_step_ms=mean(reuse) if reuse else 0,
             request_overhead_ms=overhead,
+        )
+    if batched_check:
+        stats.update(
             effective_ratio=cfg["active_token_count"] / cfg["generated_token_count"],
             generated_tokens=cfg["generated_token_count"],
             reference_tokens=cfg.get("reference_token_count"),
@@ -889,8 +898,19 @@ def longcat(out, model, formal):
                             if fixed and not fixed_mask_identity(result.trace, fixed):
                                 raise ValueError("LongCat fixed trace changed")
                             fixed = result.trace
-                            timing = native_stats(result.metadata, actions, event_values(result.metadata, actions),
-                                                  reuse_values=reuse_values(result.metadata, actions))
+                            capture_steps = set(result.metadata.get("capture_step_indices", ()))
+                            values = event_values(result.metadata, actions)
+                            timing = native_stats(
+                                result.metadata, actions, values,
+                                capture_steps=capture_steps,
+                                reuse_values=reuse_values(result.metadata, actions),
+                            )
+                            if denoiser.graph and capture_steps and timing.get("sparse_step_ms") is not None:
+                                indexed = dict(zip((i for i, a in enumerate(actions) if a != "reuse"), values))
+                                cap_ms = sum(max(0, indexed[s] - timing["sparse_step_ms"]) for s in capture_steps if s in indexed)
+                                timing.update(capture_trials=len(capture_steps) * 2, capture_wall_ms=cap_ms)
+                            elif denoiser.graph:
+                                timing.update(capture_trials=0, capture_wall_ms=0.0)
                             digests.add(sha(target / "output.png"))
                         timing.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                                       peak_reserved_bytes=torch.cuda.max_memory_reserved())
@@ -1022,7 +1042,10 @@ def main():
     if args.stage == "H5":
         from ncu_step import run
 
-        status = run(args.model, args.stage_dir or args.output / args.stage, os.environ.copy())
+        status = run(
+            args.model, args.stage_dir or args.output / args.stage, os.environ.copy(),
+            flux_model=args.flux_model,
+        )
         return 0 if status in ("PASS", "SKIPPED") else 1
     scope = STAGES[args.stage].copy()
     if "shards" in scope and args.shard is not None:

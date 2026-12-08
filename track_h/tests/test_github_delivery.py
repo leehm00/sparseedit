@@ -2233,7 +2233,11 @@ def test_h9_registration_summary_and_clip_parsing(tmp_path):
         "ext-heldout-1024",
         "qwen-budget-1024",
         "longcat-budget-1024",
+        "qwen-traj-masked-1024",
+        "qwen-traj-masked-768",
+        "longcat-warm-1024",
         "flux-pareto-1024",
+        "selector-late-768",
         "flux-pareto-768",
     ]
     assert set(h9.H9_SHARDS) == {j["shard_key"] for j in pool_jobs}
@@ -2321,7 +2325,7 @@ def test_h9_registration_summary_and_clip_parsing(tmp_path):
     assert "### 9.1 LongCat 1024px Budget Calibration" in md
     assert "### 9.2 Qwen 1024px Masked Budget Calibration" in md
     assert "### 9.3 FLUX 1024px & 768px External Baselines & Pareto" in md
-    assert "### 9.4 Per-Task-Type Stratified Breakdown" in md
+    assert "### 9.7 Per-Task-Type Stratified Breakdown" in md
     assert "online_kb_b010" in {r["arm"] for r in payload["H9"]["H9_longcat_budget"]}
     assert "online_kb_b010_masked" in {r["arm"] for r in payload["H9"]["H9_qwen_budget"]}
     assert "regione_c004" in {r["arm"] for r in payload["H9"]["H9_flux_baselines_pareto"]}
@@ -2472,6 +2476,9 @@ def test_score_viescore_h20_protocol_discovery_cache_and_sharding(tmp_path, monk
     assert abs(sparse_g["delta_o_vs_dense"]["mean"] - 1.0) < 1e-9
     assert sorted(sparse_g["per_task"].keys()) == ["color_alter", "style_change"]
     assert (agg_out / "viescore_rows.csv").is_file()
+    viescore_md = (agg_out / "viescore_report.md").read_text(encoding="utf-8")
+    assert "### Local (8 cats) vs Global (3 cats)" in viescore_md
+    assert "### Per-Category Breakdown" in viescore_md
 
     # Partial cache (only shard 0) must surface missing_cache without misclassifying as parse_errors
     part_out = tmp_path / "part_out"
@@ -2492,3 +2499,501 @@ def test_score_viescore_h20_protocol_discovery_cache_and_sharding(tmp_path, monk
 
 
 
+
+
+def test_h9_closure_shards_9_4_to_9_7_summary(tmp_path: Path) -> None:
+    import json
+    from PIL import Image
+    import summarize_h20_run as summ
+
+    ref_run = tmp_path / "ref"
+    run_dir = tmp_path / "run"
+
+    def _mk_png(path: Path, color: tuple[int, int, int]) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (32, 32), color).save(path)
+        return "0" * 64
+
+    def _rec(
+        stage_dir: Path,
+        rel_png: str,
+        *,
+        model: str,
+        res: int,
+        split: str,
+        ratio: float,
+        arm: str,
+        case_tag: str,
+        wall: float,
+        sparse_step: float,
+        color: tuple[int, int, int] = (10, 20, 30),
+    ) -> dict:
+        _mk_png(stage_dir / rel_png, color)
+        return {
+            "model": model,
+            "resolution": res,
+            "split": split,
+            "ratio": ratio,
+            "repetition": 0,
+            "arm": arm,
+            "case_tag": case_tag,
+            "source_id": case_tag,
+            "request_wall_ms": wall,
+            "sparse_step_ms": sparse_step,
+            "capture_wall_ms": 0.0,
+            "capture_trials": 0,
+            "peak_allocated_bytes": 1024 ** 3,
+            "png": rel_png,
+            "png_sha256": f"{arm}_{case_tag}",
+        }
+
+    h1_ref = ref_run / "H1"
+    h1_ref.mkdir(parents=True)
+    (h1_ref / "requests.json").write_text(json.dumps([
+        _rec(h1_ref, "r768/cal3/dense/color_alter_001.png", model="qwen", res=768, split="cal3", ratio=0.2, arm="dense", case_tag="color_alter_001", wall=10000.0, sparse_step=350.0),
+        _rec(h1_ref, "r768/cal3/cpb1/color_alter_001.png", model="qwen", res=768, split="cal3", ratio=0.2, arm="cond_persist_b1", case_tag="color_alter_001", wall=8000.0, sparse_step=250.0),
+        _rec(h1_ref, "r768/oh/dense/color_alter_001.png", model="qwen", res=768, split="online_heldout", ratio=0.2, arm="dense", case_tag="color_alter_001", wall=10000.0, sparse_step=350.0),
+        _rec(h1_ref, "r768/oh/dense/style_change_001.png", model="qwen", res=768, split="online_heldout", ratio=0.2, arm="dense", case_tag="style_change_001", wall=10000.0, sparse_step=350.0),
+    ]))
+    h2_ref = ref_run / "H2"
+    h2_ref.mkdir(parents=True)
+    (h2_ref / "requests.json").write_text(json.dumps([
+        _rec(h2_ref, "r768/oh/dense/color_alter_001.png", model="flux", res=768, split="online_heldout", ratio=0.2, arm="dense", case_tag="color_alter_001", wall=8000.0, sparse_step=280.0),
+        _rec(h2_ref, "r768/oh/dense/style_change_001.png", model="flux", res=768, split="online_heldout", ratio=0.2, arm="dense", case_tag="style_change_001", wall=8000.0, sparse_step=280.0),
+    ]))
+    h3_ref = ref_run / "H3"
+    h3_ref.mkdir(parents=True)
+    (h3_ref / "requests.json").write_text(json.dumps([
+        _rec(h3_ref, "r1024/oh/dense/color_alter_001.png", model="longcat", res=1024, split="online_heldout", ratio=0.2, arm="dense", case_tag="color_alter_001", wall=12000.0, sparse_step=400.0),
+    ]))
+
+    h9_dir = run_dir / "H9"
+    h9_dir.mkdir(parents=True)
+    (h9_dir / "requests.json").write_text(json.dumps([
+        _rec(h9_dir, "qwen/fixed/color_alter_001.png", model="qwen", res=768, split="fixed_indep6", ratio=0.2, arm="masked_joint_cfg_b2", case_tag="color_alter_001", wall=4500.0, sparse_step=120.0),
+        _rec(h9_dir, "flux/pareto/color_alter_001.png", model="flux", res=768, split="online_heldout", ratio=0.2, arm="regione_c004", case_tag="color_alter_001", wall=4100.0, sparse_step=112.0),
+        _rec(h9_dir, "flux/pareto/style_change_001.png", model="flux", res=768, split="online_heldout", ratio=0.2, arm="regione_c004", case_tag="style_change_001", wall=4100.0, sparse_step=112.0),
+        _rec(h9_dir, "flux/late/color_alter_001.png", model="flux", res=768, split="online_heldout", ratio=0.2, arm="late_random_110", case_tag="color_alter_001", wall=4000.0, sparse_step=110.0),
+        _rec(h9_dir, "flux/late/style_change_001.png", model="flux", res=768, split="online_heldout", ratio=0.2, arm="late_random_110", case_tag="style_change_001", wall=4000.0, sparse_step=110.0),
+        _rec(h9_dir, "longcat/warm/color_alter_001.png", model="longcat", res=1024, split="warm_longcat_session", ratio=0.2, arm="sparse_graph", case_tag="color_alter_001", wall=4200.0, sparse_step=115.0),
+        _rec(h9_dir, "longcat/warm/dense/color_alter_001.png", model="longcat", res=1024, split="warm_longcat_session", ratio=0.2, arm="dense", case_tag="color_alter_001", wall=12000.0, sparse_step=400.0),
+    ]))
+
+    t_dir = h9_dir / "shards" / "qwen-traj-masked-1024"
+    t_dir.mkdir(parents=True)
+    (t_dir / "trajectory_masked.json").write_text(json.dumps({
+        "resolution": 1024,
+        "aggregate": {
+            "b1_eager": {"n": 2, "mean_wall_ms": 9000.0, "mean_sparse_step_ms": 300.0},
+            "masked_graph": {
+                "n": 2, "trace_equal_count": 2, "exact_sha_count": 0,
+                "mean_wall_ms": 4500.0, "mean_sparse_step_ms": 110.0, "mean_speedup_vs_b1_eager": 2.0,
+            },
+            "masked_graph_vs_terminal_b2": {"n": 2, "mean_sparse_step_speedup": 2.1, "mean_wall_speedup": 1.8},
+        },
+    }))
+
+    s_dir = h9_dir / "shards" / "selector-late-768"
+    s_dir.mkdir(parents=True)
+    (s_dir / "connectivity_per_step.json").write_text(json.dumps([
+        {"split": "online_heldout", "selector": "forward", "step": 10, "components": 12},
+        {"split": "online_heldout", "selector": "late_random_110", "step": 20, "components": 48},
+    ]))
+    (s_dir / "score_stats.json").write_text(json.dumps({
+        "resolution": 768,
+        "late_random_start_step": 18,
+        "groups": [
+            {
+                "split": "online_heldout", "arm": "late_random_110", "bucket": "step_8_17",
+                "n": 10, "std_mean": 0.1234, "entropy_norm_mean": 0.9123,
+                "topk_mass_mean": 0.3456, "boundary_margin_mean": 0.01234,
+            }
+        ],
+    }))
+
+    w_dir = h9_dir / "shards" / "longcat-warm-1024"
+    w_dir.mkdir(parents=True)
+    (w_dir / "sessions.json").write_text(json.dumps([{
+        "model": "longcat",
+        "resolution": 1024,
+        "arm": "sparse_graph",
+        "case_tag": "color_alter_001",
+        "dense_request_wall_ms": 12000.0,
+        "eager_request_wall_ms": 5800.0,
+        "cold_request_wall_ms": 9500.0,
+        "steady_request_wall_ms": 4200.0,
+        "capture_ms": 5300.0,
+        "steady_speedup_vs_dense": 2.86,
+        "r_star": 2,
+        "measured_r_star": 2,
+        "bit_exact": True,
+    }]))
+
+    md, payload = summ.summarize_run(run_dir, ref_run=ref_run, enable_psnr=False)
+    for heading in (
+        "### 9.4 Qwen SM90 Fixed Cohort (indep6) & Dual-Lane Trajectory (768px & 1024px)",
+        "### 9.5 FLUX 768px Late-Random Selector & Priority Score Concentration",
+        "### 9.6 LongCat 1024px Warm Graph Session Replay",
+        "### 9.7 Per-Task-Type Stratified Breakdown (GEdit-Bench 11 Categories)",
+        "#### Local (8 cats) vs Global (3 cats) Rollup",
+    ):
+        assert heading in md
+    for key in (
+        "H9_qwen_fixed_indep6",
+        "H9_qwen_trajectory_masked",
+        "H9_selector_late",
+        "H9_score_stats",
+        "H9_longcat_warm_sessions",
+        "H9_longcat_warm_requests",
+        "H9_task_stratification",
+    ):
+        assert key in payload["H9"]
+
+
+def test_longcat_warm_reset_and_flux_capture_step_exclusion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from types import SimpleNamespace
+    import torch
+    from PIL import Image
+    import h2_runtime.flux_native as flux_native
+    import run_stage
+    from vllm_omni.diffusion.models.longcat_image.sparseedit_pipeline import LongCatSparseDenoiser
+    from vllm_omni.diffusion.models.longcat_image.sparseedit_runtime import LongCatSparseEditConfig
+
+    d = LongCatSparseDenoiser.__new__(LongCatSparseDenoiser)
+    d.config = LongCatSparseEditConfig(ratio=0.2)
+    d.mode = "ready"
+    d.online = False
+    d.step = 27
+    d.capture_step_indices = {8}
+    d.step_records = [{"step": 8}]
+    d._current_step_timing = {"step": 8}
+    d._flow_times = [0.9, 0.8]
+    d._fixed_indices = torch.tensor([0, 1])
+    d.online_policy = object()
+    buf_sentinel = {"positive": object()}
+    d.graph_buffers = buf_sentinel
+    full_ids = torch.arange(6).reshape(2, 3)
+    ids_ptr = full_ids.data_ptr()
+    d.full_img_ids = full_ids
+    cache_calls: list[str] = []
+
+    class _DummyCache:
+        def reset_request(self) -> None:
+            cache_calls.append("reset")
+
+    dummy_cache = _DummyCache()
+    d.branches = {"positive": SimpleNamespace(cache=dummy_cache, cond=object())}
+    d.reset_for_session_request()
+
+    assert d.graph_buffers is buf_sentinel
+    assert d.branches["positive"].cache is dummy_cache
+    assert cache_calls == []
+    assert d.full_img_ids.data_ptr() == ids_ptr
+    assert d.step == -1
+    assert d.capture_step_indices == set()
+    assert d._flow_times is None
+    assert d._fixed_indices is None
+    assert d.online_policy is None
+
+    d.mode = "inplace"
+    d.reset_for_session_request()
+    assert cache_calls == ["reset"]
+
+    src_p = tmp_path / "src.png"
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(src_p)
+    case = {"case_tag": "c1", "source_id": "c1", "input_path": str(src_p), "instruction": "edit"}
+
+    stub_meta = {
+        "complete_request_peak_memory": {"max_memory_allocated": 100, "max_memory_reserved": 200},
+        "step_records": [
+            (
+                {"step": s, "phase": "full", "transformer_computed": True, "is_sparse_step": False}
+                if (s < 8 or s == 23)
+                else {"step": s, "phase": "sparse", "transformer_computed": True, "is_sparse_step": True, "indices": [0, 1]}
+            )
+            for s in range(28)
+        ],
+        "timing": {
+            "step_forward_device_seconds": [
+                0.05 if (s < 8 or s == 23) else (0.50 if s == 8 else 0.02)
+                for s in range(28)
+            ]
+        },
+        "run_config": {
+            "graph": {
+                "branches": {
+                    "positive": {"warmup_trials": 2, "preparation_seconds": 0.24},
+                    "negative": {"warmup_trials": 2, "preparation_seconds": 0.24},
+                }
+            }
+        },
+    }
+    monkeypatch.setattr(
+        flux_native,
+        "run_native",
+        lambda _w, _in, _inst, _side, _m, _opt, *, output: (
+            Path(output).parent.mkdir(parents=True, exist_ok=True),
+            Image.new("RGB", (32, 32), (4, 5, 6)).save(output),
+            {"request_wall_seconds": 1.31, "runtime_metadata": stub_meta},
+        )[-1],
+    )
+    out_cold = tmp_path / "cold"
+    out_cold.mkdir()
+    _w_c, st_cold, _m_c = run_stage.run_flux_case(
+        None, out_cold, case, 768, 0.2, "sparseedit_pad64", None, check_batched_graph=False,
+    )
+    assert st_cold["capture_trials"] == 4
+    assert st_cold["capture_wall_ms"] == pytest.approx(480.0)
+    assert st_cold["sparse_step_ms"] == pytest.approx(20.0)
+
+    stub_meta["timing"]["step_forward_device_seconds"] = [
+        0.05 if (s < 8 or s == 23) else 0.02 for s in range(28)
+    ]
+    stub_meta["run_config"]["graph"]["branches"] = {
+        "positive": {"warmup_trials": 0, "preparation_seconds": 0.0},
+        "negative": {"warmup_trials": 0, "preparation_seconds": 0.0},
+    }
+    out_warm = tmp_path / "warm"
+    out_warm.mkdir()
+    _w_w, st_warm, _m_w = run_stage.run_flux_case(
+        None, out_warm, case, 768, 0.2, "sparseedit_pad64", None, check_batched_graph=False,
+    )
+    assert st_warm["capture_trials"] == 0
+    assert st_warm["capture_wall_ms"] == pytest.approx(0.0)
+    assert st_warm["sparse_step_ms"] == pytest.approx(20.0)
+
+
+def test_flux_late_random_and_priority_stats() -> None:
+    import math
+    import torch
+    from vllm_omni.diffusion.models.flux.acceleration import FluxKontextAccelerationConfig
+    import vllm_omni.diffusion.models.flux.paper_selector_runtime as psr
+
+    cfg = FluxKontextAccelerationConfig(
+        sparseedit_paper_mode="late_random",
+        sparseedit_late_random_start_step=18,
+    )
+    cfg_fwd = FluxKontextAccelerationConfig(
+        sparseedit_paper_mode="forward",
+    )
+    assert cfg.sparseedit_paper_mode == "late_random"
+    assert cfg.sparseedit_late_random_start_step == 18
+    assert psr._is_random_step(cfg, 17) is False
+    assert psr._is_random_step(cfg, 18) is True
+    assert psr._is_random_step(cfg_fwd, 18) is False
+    assert psr._weight_for_step(cfg, step=10, flow_time=0.5, warmup_flow_time=0.9) == pytest.approx(
+        psr._weight_for_step(cfg_fwd, step=10, flow_time=0.5, warmup_flow_time=0.9)
+    )
+    assert psr._weight_for_step(cfg, step=18, flow_time=0.5, warmup_flow_time=0.9) == pytest.approx(0.0)
+
+    prio = torch.tensor([[1.0, 2.0, 5.0, 10.0]], dtype=torch.float32)
+    active = torch.tensor([[2, 3]], dtype=torch.long)
+    stats = psr._priority_distribution_stats(prio, active)
+    assert set(stats) == {"std", "entropy_norm", "topk_mass", "boundary_margin"}
+    assert all(math.isfinite(float(v)) for v in stats.values())
+    assert stats["boundary_margin"] == pytest.approx(3.0)
+    assert 0.0 <= stats["entropy_norm"] <= 1.0
+
+
+def test_qwen_trajectory_masked_arms() -> None:
+    from types import SimpleNamespace
+    import torch
+    import track_h_qwen.qwen_trajectory as qt
+    from track_h_qwen.frozen.qwen_image.sparseedit_native_runtime import (
+        QwenLayerKV,
+        QwenSparseEditConfig,
+        QwenSparseKVCache,
+    )
+
+    pipeline = SimpleNamespace(transformer=SimpleNamespace(transformer_blocks=[object(), object()]))
+    cfg = QwenSparseEditConfig(ratio=0.2)
+    for arm, exp_graph in (
+        ("masked_eager", False),
+        ("masked_graph", True),
+        ("forced_masked_eager", False),
+        ("forced_masked_graph", True),
+        ("b1_decision_terminal_b2_masked", False),
+    ):
+        d = qt.TrajectoryDenoiser(pipeline, cfg, arm)
+        assert d.compact_attention == "masked"
+        assert d.graph is exp_graph
+
+    d_term = qt.TrajectoryDenoiser(pipeline, cfg, "b1_decision_terminal_b2_masked")
+    d_term._prompt_masks = {
+        "positive": torch.tensor([True, True]),
+        "negative": torch.tensor([True]),
+    }
+    d_term._prompt_lengths = {"positive": 2, "negative": 1}
+    d_term.branches = {b: SimpleNamespace(cache=QwenSparseKVCache("direct")) for b in ("positive", "negative")}
+    for layer in range(2):
+        for b, txt_t in (("positive", 2), ("negative", 1)):
+            k = torch.zeros((1, txt_t + 2, 4, 8), dtype=torch.bfloat16)
+            v = torch.zeros((1, txt_t + 2, 4, 8), dtype=torch.bfloat16)
+            d_term.branches[b].cache.layers[(b, layer)] = QwenLayerKV(
+                key=k, value=v, image_tokens=2, generated_tokens=2, text_tokens=txt_t,
+            )
+    d_term._switch_to_joint()
+    assert d_term.arena is not None
+    assert d_term.arena.attention == "masked"
+    assert d_term.joint_cfg is True
+
+
+def test_ncu_step_targets_perm_skip_and_h5_rollup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import shutil
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    import ncu_step
+    import run_track_h
+    import summarize_h20_run as summ
+
+    assert len(ncu_step.QWEN_NCU_TARGETS) == 6
+    assert len(ncu_step.FLUX_NCU_TARGETS) == 3
+
+    help_proc = subprocess.run(
+        [sys.executable, str(Path(run_track_h.__file__).resolve()), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--flux-model" in help_proc.stdout
+
+    flux_dir = tmp_path / "flux_m"
+    flux_dir.mkdir()
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/local/cuda/bin/ncu")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, stdout=None, **_kw: (
+            calls.append(list(cmd)),
+            stdout.write("==ERROR== ERR_NVGPUCTRPERM: permission denied\n") if stdout else None,
+            SimpleNamespace(returncode=1),
+        )[-1],
+    )
+    out_ncu = tmp_path / "h5_out"
+    status = ncu_step.run(tmp_path / "qwen_m", out_ncu, {"CUDA_VISIBLE_DEVICES": "GPU-0"}, flux_model=flux_dir)
+    assert status == "SKIPPED"
+    assert len(calls) == 1
+
+    run_dir = tmp_path / "run_h5"
+    arm_dir = run_dir / "H5" / "qwen_k20_masked_joint_cfg_b2"
+    arm_dir.mkdir(parents=True)
+    gib = 1024.0 ** 3
+    (run_dir / "H5" / "completion.json").write_text(json.dumps({
+        "status": "PASS",
+        "arms": {"qwen_k20_masked_joint_cfg_b2": "PASS"},
+    }))
+    (arm_dir / "metrics.csv").write_text(
+        '"ID","Metric Name","Metric Value"\n'
+        f'"0","dram__bytes_read.sum","{2.0 * gib}"\n'
+        f'"0","dram__bytes_write.sum","{1.0 * gib}"\n'
+        '"0","sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed","42.50"\n'
+        '"0","sm__cycles_active.avg.pct_of_peak_sustained_elapsed","71.25"\n',
+        encoding="utf-8",
+    )
+    h5_data, h5_md = summ._summarize_h5(run_dir)
+    assert h5_data["kernel_counts"]["qwen_k20_masked_joint_cfg_b2"] == 1
+    assert "### 7.1 Hardware Counter Rollup (Step 10)" in h5_md
+    assert "2.000" in h5_md
+    assert "3.000" in h5_md
+    assert "42.50" in h5_md
+
+
+def test_clip_offline_ssim_exact_stratify_and_qwen_serial_parity(tmp_path: Path) -> None:
+    import json
+    from PIL import Image
+    import score_table1_clip_h20 as sc
+
+    p_a = tmp_path / "a.png"
+    p_b = tmp_path / "b.png"
+    p_c = tmp_path / "c.png"
+    Image.new("RGB", (32, 32), (80, 90, 100)).save(p_a)
+    Image.new("RGB", (32, 32), (80, 90, 100)).save(p_b)
+    Image.new("RGB", (32, 32), (200, 30, 40)).save(p_c)
+
+    ssim_eq, is_eq = sc._compute_pair_ssim_and_exact(p_a, p_b)
+    assert (ssim_eq, is_eq) == (1.0, True)
+    ssim_diff, is_diff = sc._compute_pair_ssim_and_exact(p_a, p_c)
+    assert is_diff is False
+    assert ssim_diff < 1.0
+
+    sg = sc.ScoredGroup(
+        label="H8|r768|online_heldout|k20|online_kb_masked",
+        model="Qwen-Image-Edit",
+        benchmark="GEdit-Bench",
+        method="online_kb_masked",
+        cfg_mode="track_h_v5",
+        config_id="H8|r768|online_heldout|k20|online_kb_masked",
+        schema="track_h_v5",
+        run_dir=str(tmp_path),
+        n_pairs=2,
+        n_with_input=2,
+        missing_output=0,
+        missing_dense=0,
+        missing_input=0,
+        missing_text=0,
+        truncated_texts=0,
+        lpips=0.1,
+        psnr=25.0,
+        ssim=0.9,
+        latency_s=4.0,
+        speedup=2.0,
+        clip_i={"mean": 0.89},
+        clip_d={"mean": 0.98},
+        clip_t={"mean": 0.25},
+        delta_clip_t_vs_dense={"mean": -0.001, "CI95": [-0.002, 0.0]},
+        delta_clip_i_vs_dense={"mean": -0.002, "CI95": [-0.003, 0.0]},
+        exact_images=0,
+        per_case_rows=[
+            {"category": "color_alter", "lpips": 0.08, "ssim": 0.92, "clip_d": 0.99, "clip_t": 0.25, "dense_clip_t": 0.251},
+            {"category": "style_change", "lpips": 0.12, "ssim": 0.88, "clip_d": 0.97, "clip_t": 0.25, "dense_clip_t": 0.251},
+        ],
+    )
+    strat = sc.compute_track_h_task_stratification([sg])
+    assert any(r["scope"] == "regime" and r["bucket"] == "Local (8 cats)" for r in strat)
+    assert any(r["scope"] == "regime" and r["bucket"] == "Global (3 cats)" for r in strat)
+    assert any(r["scope"] == "category" and r["bucket"] == "style_change" for r in strat)
+
+    m_dir = tmp_path / "masked" / "case1"
+    s_dir = tmp_path / "serial" / "case1"
+    m_dir.mkdir(parents=True)
+    s_dir.mkdir(parents=True)
+    m_png, s_png = m_dir / "output.png", s_dir / "output.png"
+    Image.new("RGB", (32, 32), (80, 90, 100)).save(m_png)
+    Image.new("RGB", (32, 32), (82, 90, 100)).save(s_png)
+    (m_dir / "trace.json").write_text(json.dumps({"steps": [{"step": i, "indices": [0, 1]} for i in range(15)]}))
+    (s_dir / "trace.json").write_text(json.dumps({
+        "steps": [{"step": i, "indices": [0, 2] if i == 12 else [0, 1]} for i in range(15)],
+    }))
+
+    cfg_m = sc.CandidateConfig(
+        schema="track_h_v5", run_dir=tmp_path, model="Qwen-Image-Edit", benchmark="GEdit-Bench",
+        method="online_kb_masked", cfg_mode="track_h_v5", config_id="H8|r768|online_heldout|k20|online_kb_masked",
+        row_loader=lambda: [sc.CandidateRow(case_tag="case1", category="color_alter", output_path=m_png, dense_path=None, source_id="case1")],
+    )
+    cfg_s = sc.CandidateConfig(
+        schema="track_h_v5", run_dir=tmp_path, model="Qwen-Image-Edit", benchmark="GEdit-Bench",
+        method="online_serial", cfg_mode="track_h_v5", config_id="H1|r768|online_heldout|k20|online_serial",
+        row_loader=lambda: [sc.CandidateRow(case_tag="case1", category="color_alter", output_path=s_png, dense_path=None, source_id="case1")],
+    )
+    parity = sc.compute_qwen_masked_vs_serial_parity([cfg_m, cfg_s], scored_groups=[], lpips_scorer=None)
+    assert len(parity) == 1
+    assert parity[0]["trace_checked"] == 1
+    assert parity[0]["trace_diverged"] == 1
+    assert parity[0]["first_div_step_median"] == 12
+    assert parity[0]["exact_n"] == 0
+    assert 0.0 <= parity[0]["ssim_vs_serial"] <= 1.0
+
+    md = sc.render_markdown_report(
+        discover_only=False, data_root=tmp_path, clip_spec=None, searched_clip_paths=[],
+        scorer_identity=None, parity_info=None, cache_stats=None,
+        meta_index=sc.BenchmarkMetadataIndex(None, None), discovered_dirs=[], all_configs=[cfg_m, cfg_s],
+        matched_table1={}, scored_groups=[sg], elapsed_s=0.1, show_table1_coverage=False,
+        task_stratification=strat, qwen_serial_parity=parity,
+    )
+    assert "### Local (8 cats) vs Global (3 cats)" in md
+    assert "## 4d. Qwen SM90 Masked vs Serial Trajectory & Quality Parity" in md

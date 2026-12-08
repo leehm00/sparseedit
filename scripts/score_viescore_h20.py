@@ -1035,8 +1035,29 @@ def render_viescore_markdown(
         ))
 
     if compute_per_task and groups:
+        global_cats = getattr(clip_mod, "GLOBAL_TASK_TYPES", frozenset({"background_change", "style_change", "tone_transfer"}))
+        reg_rows: list[list[str]] = []
         pt_rows: list[list[str]] = []
         for g in sorted(groups, key=lambda x: (x.model, x.config_id)):
+            by_reg: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for crow in g.per_case_rows:
+                regime = "Global (3 cats)" if str(crow.get("category") or "") in global_cats else "Local (8 cats)"
+                by_reg[regime].append(crow)
+            for regime in ("Local (8 cats)", "Global (3 cats)"):
+                crows = by_reg.get(regime) or []
+                if not crows:
+                    continue
+                deltas = [c["delta_o"] for c in crows if c.get("delta_o") is not None]
+                reg_rows.append([
+                    g.model,
+                    g.config_id,
+                    regime,
+                    str(len(crows)),
+                    f"{sum(c['sc'] for c in crows) / len(crows):.2f}",
+                    f"{sum(c['pq'] for c in crows) / len(crows):.2f}",
+                    f"{sum(c['o'] for c in crows) / len(crows):.2f}",
+                    f"{(sum(deltas) / len(deltas)):+.2f}" if deltas else "-",
+                ])
             for cat_name, st in sorted(g.per_task.items()):
                 pt_rows.append([
                     g.model,
@@ -1048,12 +1069,20 @@ def render_viescore_markdown(
                     f"{st['o']:.2f}",
                     f"{st['delta_o']:+.2f}" if st["delta_o"] is not None else "-",
                 ])
-        if pt_rows:
+        if reg_rows or pt_rows:
             lines.append("\n## 4. Per-Task-Type Breakdown\n")
-            lines.append(clip_mod._md_table(
-                ["Model", "Config", "TaskType", "N", "SC↑", "PQ↑", "O↑", "ΔO"],
-                pt_rows,
-            ))
+            if reg_rows:
+                lines.append("\n### Local (8 cats) vs Global (3 cats)\n")
+                lines.append(clip_mod._md_table(
+                    ["Model", "Config", "Regime", "N", "SC↑", "PQ↑", "O↑", "ΔO"],
+                    reg_rows,
+                ))
+            if pt_rows:
+                lines.append("\n### Per-Category Breakdown\n")
+                lines.append(clip_mod._md_table(
+                    ["Model", "Config", "TaskType", "N", "SC↑", "PQ↑", "O↑", "ΔO"],
+                    pt_rows,
+                ))
 
     return "\n".join(lines) + "\n"
 

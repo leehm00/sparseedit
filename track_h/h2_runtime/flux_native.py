@@ -187,7 +187,7 @@ def native_worker(
     paper_budget_scale=None, paper_max_consecutive_reuse=None,
     profile=False, route=False, session="off", cache_backend=None, cache_config=None, source_root=None,
     encoder_residency="resident", stage_memory=False, attention_backend=None,
-    profile_step=None, profile_dir=None,
+    profile_step=None, profile_dir=None, ncu_step=None,
 ):
     """Keep the proven BF16, all-resident native worker on the inherited GPU."""
     verify_gpu(gpu_uuid, allow_self=True)
@@ -221,6 +221,8 @@ def native_worker(
     if profile_step is not None and profile_dir is not None:
         env["SPARSEEDIT_PROFILE_STEP"] = str(int(profile_step))
         env["SPARSEEDIT_PROFILE_DIR"] = str(Path(profile_dir).resolve())
+    if ncu_step is not None:
+        env["SPARSEEDIT_NCU_STEP"] = str(int(ncu_step))
     with patch.dict(os.environ, env):
         sys.path.insert(0, str(source))
         try:
