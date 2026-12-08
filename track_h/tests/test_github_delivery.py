@@ -1074,3 +1074,374 @@ def test_summarize_h20_run_covers_all_stages_and_psnr(tmp_path):
              arm="direct", request_wall_ms=750.0, full_steps=9, sparse_steps=19, reuse_steps=0)
     ]))
     assert summ.main([str(partial), "--no-write", "--quiet"]) == 0
+
+
+def test_h8_plan_and_default_stages_unchanged():
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    default_plan = json.loads(subprocess.check_output(
+        ["bash", str(repo_root / "track_h/run_h20.sh"), "--dry-run"], text=True,
+    ))
+    assert list(default_plan["stages"]) == ["H1", "H2", "H3", "H4", "H6", "H7"]
+    assert "H8" not in default_plan["stages"]
+
+    h8_plan = json.loads(subprocess.check_output(
+        ["bash", str(repo_root / "track_h/run_h20.sh"), "--stages", "H8", "--gpus", "0,1,2,3,4,5,6,7", "--dry-run"],
+        text=True,
+    ))
+    assert list(h8_plan["stages"]) == ["H8"]
+    assert [job["name"] for job in h8_plan["workloads"]] == [
+        "H8-selector-a-768",
+        "H8-selector-b-768",
+        "H8-ext-heldout-768",
+        "H8-routing-heldout-768",
+        "H8-qwen-masked-1024",
+        "H8-flux-warm-1536",
+        "H8-qwen-masked-768",
+        "H8-diag-flux-1024",
+        "H8-diag-qwen-1024",
+        "H8-diag-longcat-1024",
+    ]
+
+
+def test_h8_lazy_import_hygiene():
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[2]
+    profiler_path = str(repo_root / "source/vllm_omni/diffusion/models/flux/step_profiler.py")
+    script = (
+        "import importlib.util, json, sys\n"
+        f"sys.path.insert(0, {str(repo_root / 'track_h')!r})\n"
+        "import h8_hopper_followups\n"
+        f"spec = importlib.util.spec_from_file_location('step_profiler_isolated', {profiler_path!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(mod)\n"
+        "print(json.dumps({m: (m in sys.modules) for m in ('numpy', 'scipy', 'torch')}))\n"
+    )
+    output = subprocess.check_output([sys.executable, "-c", script], text=True)
+    assert json.loads(output) == {"numpy": False, "scipy": False, "torch": False}
+
+
+def test_h8_options_and_qwen_masked_pool(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    from PIL import Image
+
+    repo_root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(repo_root / "source"))
+    from vllm_omni.diffusion.models.flux.acceleration import FluxKontextAccelerationConfig
+    from vllm_omni.diffusion.models.flux import step_profiler
+    import h8_hopper_followups
+    import qwen_session
+
+    for pol in (*h8_hopper_followups.SELECTOR_POLICIES_A, *h8_hopper_followups.SELECTOR_POLICIES_B):
+        opts = h8_hopper_followups.selector_options_h8(pol, 0.2)
+        payload = {**opts, "flux_acceleration_method": "sparseedit"}
+        cfg = FluxKontextAccelerationConfig.from_extra_args(payload, num_inference_steps=28)
+        assert cfg.method == "sparseedit"
+        if pol == "blend_05":
+            assert cfg.sparseedit_paper_mode == "constant"
+            assert cfg.sparseedit_paper_constant_weight == pytest.approx(0.5)
+
+    # Check step_profiler no-op when unset + kernel categorization + summary
+    monkeypatch.delenv("SPARSEEDIT_PROFILE_STEP", raising=False)
+    monkeypatch.delenv("SPARSEEDIT_PROFILE_DIR", raising=False)
+    with step_profiler.flux_step_profiler_context(10, label="noop") as ctx:
+        assert ctx is None
+    assert step_profiler.categorize_cuda_kernel("cudnn_attn_fwd") == "attention"
+    assert step_profiler.categorize_cuda_kernel("nvjet_tst_128x64") == "gemm_cublas"
+    assert step_profiler.categorize_cuda_kernel("rms_norm_kernel") == "norm_rope_elemwise"
+    assert step_profiler.categorize_cuda_kernel("CatArrayBatchedCopy") == "copy_scatter_gather"
+    assert step_profiler.categorize_cuda_kernel("custom_my_op") == "other"
+    fake_prof = SimpleNamespace(
+        key_averages=lambda: [
+            SimpleNamespace(
+                key="cudnn_attn_fwd",
+                device_type=torch.autograd.DeviceType.CUDA,
+                self_device_time_total=2000.0,
+                self_cpu_time_total=0.0,
+                count=10,
+            ),
+            SimpleNamespace(
+                key="nvjet_gemm",
+                device_type=torch.autograd.DeviceType.CUDA,
+                self_device_time_total=1000.0,
+                self_cpu_time_total=0.0,
+                count=20,
+            ),
+            SimpleNamespace(
+                key="aten::mm",
+                device_type=torch.autograd.DeviceType.CPU,
+                self_device_time_total=0.0,
+                self_cpu_time_total=500.0,
+                count=20,
+            ),
+        ]
+    )
+    prof_sum = step_profiler.summarize_torch_profiler(fake_prof, top_k=5, label="unit", step=10)
+    assert prof_sum["total_cuda_ms"] == pytest.approx(3.0)
+    assert prof_sum["categories_ms"]["attention"] == pytest.approx(2.0)
+    assert prof_sum["categories_ms"]["gemm_cublas"] == pytest.approx(1.0)
+    assert prof_sum["total_cpu_ms"] == pytest.approx(0.5)
+
+    # Verify H20QwenDenoiser propagates compact_attention="masked" and qwen_sparse enforces pool for online_kb_masked
+    actions = ["full" if i in run_stage.FULL_STEPS else "sparse" for i in range(28)]
+
+    class FakeTrace:
+        active_count = 10
+        generated_tokens = 50
+        steps = [SimpleNamespace(action=a, indices=[] if a == "full" else [0]) for a in actions]
+
+        def save(self, out_path):
+            out_path.write_text("{}\n")
+
+    class FakeH20Denoiser:
+        def __init__(self, pipeline, config, *, variant, forced=None, session=None, compact_attention="varlen"):
+            self.pipeline = pipeline
+            self.graph = variant == "graph"
+            self.joint_cfg = variant != "serial"
+            self.compact_attention = compact_attention
+            self._graph_pool = ("pool", 1) if self.graph else None
+            self.step = 27
+            self.branch_order = []
+
+        def release_context(self):
+            pass
+
+        def run(self, **kwargs):
+            self.pipeline.vae.decode("latents")
+            sparse_steps = actions.count("sparse")
+            return SimpleNamespace(
+                output=SimpleNamespace(images=[Image.new("RGB", (8, 8))]),
+                trace=FakeTrace(),
+                metadata={
+                    "step_actions": actions,
+                    "joint_cfg": self.joint_cfg,
+                    "graph_requested": self.graph,
+                    "compact_attention": self.compact_attention,
+                    "shared_graph_pool": self._graph_pool is not None,
+                    "graph_replays": {"joint": sparse_steps} if self.graph else {},
+                    "capture_step_indices": [8] if self.graph else [],
+                    "device_events": [{"name": f"step{i}:op", "milliseconds": 1.0} for i in range(28)],
+                    "native_request_wall_seconds": 0.1,
+                    "arithmetic": f"{self.compact_attention}_joint_cfg_b2",
+                    "reference_tokens": 50,
+                    "text_tokens": 10,
+                },
+            )
+
+    monkeypatch.setattr(qwen_session, "H20QwenDenoiser", FakeH20Denoiser)
+    monkeypatch.setattr(run_stage, "check_no_foreign_cuda_process", lambda: None)
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            synchronize=lambda: None,
+            reset_peak_memory_stats=lambda: None,
+            empty_cache=lambda: None,
+            max_memory_allocated=lambda: 100,
+            max_memory_reserved=lambda: 200,
+        )
+    )
+    fake_pipeline = SimpleNamespace(vae=SimpleNamespace(decode=lambda *_a, **_kw: "ok"))
+    img = Image.new("RGB", (8, 8))
+    for arm in ("online_kb_masked", "forced_graph_masked"):
+        case_dir = tmp_path / arm
+        case_dir.mkdir()
+        _, timing, _ = run_stage.qwen_sparse(fake_torch, fake_pipeline, {}, img, "edit", case_dir, 0.2, arm, None)
+        assert timing["compact_attention"] == "masked"
+        assert timing["shared_graph_pool"] is True
+
+
+def test_summarize_h20_run_h8_ref_run_ssim_jaccard_and_task_strat(tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import summarize_h20_run as summ
+
+    ref_dir = tmp_path / "ref_run"
+    h8_run = tmp_path / "h8_run"
+    (ref_dir / "H1").mkdir(parents=True)
+    (ref_dir / "H2").mkdir(parents=True)
+    for shard in (
+        "diag-qwen-1024", "diag-flux-1024", "diag-longcat-1024",
+        "qwen-masked-768", "flux-warm-1536", "selector-a-768",
+        "selector-b-768", "ext-heldout-768", "routing-heldout-768",
+    ):
+        (h8_run / "H8" / "shards" / shard).mkdir(parents=True)
+
+    base = np.full((24, 24, 3), 120, dtype=np.uint8)
+    pert = base.copy()
+    pert[0:4, 0:4, 0] = 123
+
+    def save_png(root: Path, rel: str, arr: np.ndarray) -> tuple[str, str]:
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(arr, mode="RGB").save(p)
+        return rel, hashlib.sha256(p.read_bytes()).hexdigest()
+
+    # Reference H1 & H2 dense + online rows across 2 task types
+    p_h1_d, h_h1_d = save_png(ref_dir / "H1", "768/dense_bg.png", base)
+    p_h1_o, h_h1_o = save_png(ref_dir / "H1", "768/kb_bg.png", pert)
+    (ref_dir / "H1" / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="dense", request_wall_ms=1000.0, full_steps=28,
+             sparse_steps=0, reuse_steps=0, png=p_h1_d, png_sha256=h_h1_d),
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="online_kb", request_wall_ms=400.0, full_steps=9,
+             sparse_steps=19, reuse_steps=0, png=p_h1_o, png_sha256=h_h1_o),
+    ]))
+
+    p_h2_d1, h_h2_d1 = save_png(ref_dir / "H2", "768/dense_bg.png", base)
+    p_h2_d2, h_h2_d2 = save_png(ref_dir / "H2", "768/dense_col.png", base)
+    p_h2_o1, h_h2_o1 = save_png(ref_dir / "H2", "768/pad_bg.png", pert)
+    (ref_dir / "H2" / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="dense", request_wall_ms=800.0, full_steps=28,
+             sparse_steps=0, reuse_steps=0, png=p_h2_d1, png_sha256=h_h2_d1),
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_col",
+             case_tag="color_alter_bbb", arm="dense", request_wall_ms=820.0, full_steps=28,
+             sparse_steps=0, reuse_steps=0, png=p_h2_d2, png_sha256=h_h2_d2),
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="online_pad64", request_wall_ms=300.0, full_steps=9,
+             sparse_steps=11, reuse_steps=8, png=p_h2_o1, png_sha256=h_h2_o1),
+    ]))
+
+    # H8 Qwen masked with cal3 (9 rows) + online_heldout + sessions
+    qm_dir = h8_run / "H8" / "shards" / "qwen-masked-768"
+    qm_rows = []
+    for b_pct in (10, 20, 35):
+        for i in range(3):
+            pq, hq = save_png(qm_dir, f"cal3/k{b_pct}/c{i}/output.png", pert)
+            qm_rows.append(dict(
+                resolution=768, split="cal3", ratio=b_pct / 100.0, effective_ratio=b_pct / 100.0,
+                repetition=0, source_id=f"cal{i}", case_tag=f"cal_{i}", arm="masked_joint_cfg_b2",
+                request_wall_ms=500.0 + b_pct, dense_step_ms=40.0, sparse_step_ms=10.0 + b_pct * 0.1,
+                reuse_step_ms=0.0, request_overhead_ms=100.0, capture_trials=1, capture_wall_ms=20.0,
+                full_steps=9, sparse_steps=19, reuse_steps=0, gpu_uuid="GPU-0", png=pq, png_sha256=hq,
+            ))
+    pq_h, hq_h = save_png(qm_dir, "heldout/output.png", pert)
+    qm_rows.append(dict(
+        resolution=768, split="online_heldout", ratio=0.2, effective_ratio=0.2, repetition=0,
+        source_id="s_bg", case_tag="background_change_aaa", arm="online_kb_masked",
+        request_wall_ms=380.0, dense_step_ms=40.0, sparse_step_ms=12.0, reuse_step_ms=0.0,
+        request_overhead_ms=100.0, capture_trials=1, capture_wall_ms=20.0, full_steps=9, sparse_steps=19,
+        reuse_steps=0, gpu_uuid="GPU-0", png=pq_h, png_sha256=hq_h,
+    ))
+    (qm_dir / "requests.json").write_text(json.dumps(qm_rows))
+    (qm_dir / "sessions.json").write_text(json.dumps([
+        dict(model="qwen", resolution=768, arm="online_kb_masked", case_tag="background_change_aaa",
+             cold_request_wall_ms=450.0, steady_request_wall_ms=360.0, capture_ms=90.0,
+             r_star=3, measured_r_star=2, requests={"forced_eager": {"request_wall_ms": 420.0}},
+             correctness={"hot_bit_exact": True, "cold_hot_max_abs_diff": 0})
+    ]))
+
+    # E1 profiles + microbench + backend probe
+    dq_dir = h8_run / "H8" / "shards" / "diag-qwen-1024"
+    (dq_dir / "kernel_profiles.json").write_text(json.dumps({
+        "resolution": 1024, "step": 10,
+        "profiles": {"masked_joint_cfg_b2": {
+            "total_cuda_ms": 10.0,
+            "categories_ms": {"attention": 6.0, "gemm_cublas": 3.0, "norm_rope_elemwise": 0.5, "copy_scatter_gather": 0.5, "other": 0.0},
+            "categories_pct": {"attention": 60.0, "gemm_cublas": 30.0, "norm_rope_elemwise": 5.0, "copy_scatter_gather": 5.0, "other": 0.0},
+            "top_kernels": [{"name": "cudnn_attn_fwd", "category": "attention", "self_cuda_ms": 6.0, "pct_cuda": 60.0, "count": 60}],
+        }},
+    }))
+    (dq_dir / "hopper_microbench.json").write_text(json.dumps({
+        "environment": {"torch_version": "2.6", "cuda_version": "12.4", "cudnn_version": 90500, "device_name": "NVIDIA H20", "flash_packages": {}},
+        "attention": [
+            {"shape": "qwen_1024_masked", "backend": "CUDNN_ATTENTION", "mode": "eager", "status": "PASS", "median_ms": 1.2},
+            {"shape": "qwen_1024_masked", "backend": "CUDNN_ATTENTION", "mode": "graph_side", "status": "PASS", "median_ms": 1.1},
+        ],
+        "qkv_gemm": [
+            {"m": 819, "variant": "packed_9216", "mode": "eager", "median_ms": 0.15},
+            {"m": 819, "variant": "packed_9216", "mode": "graph_side", "median_ms": 0.14},
+        ],
+    }))
+    (h8_run / "H8" / "shards" / "diag-flux-1024" / "attention_backend_probe.json").write_text(json.dumps({
+        "resolution": 1024,
+        "probe": [{"backend": "TORCH_SDPA", "arm": "full", "status": "PASS", "wall_ms": 1500.0, "dense_step_ms": 40.0, "sparse_step_ms": 15.0, "png_sha256": "abc"}],
+    }))
+    (h8_run / "H8" / "shards" / "diag-longcat-1024" / "requests.json").write_text(json.dumps([
+        dict(resolution=1024, split="diag_longcat", ratio=0.2, repetition=0, source_id="s_lc", case_tag="c_lc",
+             arm="sparse_graph_sidestream", request_wall_ms=2200.0, full_steps=9, sparse_steps=19, reuse_steps=0,
+             png="x.png", png_sha256="x")
+    ]))
+
+    # E3 FLUX 1536 warm replay
+    w15_dir = h8_run / "H8" / "shards" / "flux-warm-1536"
+    (w15_dir / "sessions.json").write_text(json.dumps([
+        dict(model="flux", resolution=1536, arm="sparseedit_pad64", case_tag="c0",
+             dense_request_wall_ms=3000.0, cold_request_wall_ms=1300.0, steady_request_wall_ms=1050.0,
+             capture_ms=250.0, steady_speedup_vs_dense=2.86, r_star=2, measured_r_star=1, bit_exact=True)
+    ]))
+
+    # E4 Selector traces + 4-CC
+    sa_dir = h8_run / "H8" / "shards" / "selector-a-768"
+    sb_dir = h8_run / "H8" / "shards" / "selector-b-768"
+    pf, hf = save_png(sa_dir, "heldout/forward/output.png", pert)
+    (sa_dir / "heldout/forward/trace.json").write_text(json.dumps({"steps": [
+        {"step": 8, "phase": "sparse", "indices": [0, 1, 2, 3]},
+        {"step": 25, "phase": "sparse", "indices": [0, 1, 4, 5]},
+    ]}))
+    (sa_dir / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="forward", request_wall_ms=310.0,
+             full_steps=9, sparse_steps=19, reuse_steps=0, png=pf, png_sha256=hf),
+    ]))
+    (sa_dir / "connectivity_per_step.json").write_text(json.dumps([
+        {"selector": "forward", "budget_pct": 20, "step": 8, "case_tag": "background_change_aaa", "split": "online_heldout", "components": 12},
+        {"selector": "forward", "budget_pct": 20, "step": 25, "case_tag": "background_change_aaa", "split": "online_heldout", "components": 80},
+    ]))
+
+    pr, hr = save_png(sb_dir, "heldout/random_110/output.png", pert)
+    (sb_dir / "heldout/random_110/trace.json").write_text(json.dumps({"steps": [
+        {"step": 8, "phase": "sparse", "indices": [0, 2, 6, 7]},
+        {"step": 25, "phase": "sparse", "indices": [0, 1, 4, 5]},
+    ]}))
+    (sb_dir / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_col",
+             case_tag="color_alter_bbb", arm="random_110", request_wall_ms=320.0,
+             full_steps=9, sparse_steps=19, reuse_steps=0, png=pr, png_sha256=hr),
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="random_110", request_wall_ms=315.0,
+             full_steps=9, sparse_steps=19, reuse_steps=0, png=pr, png_sha256=hr),
+    ]))
+    (sb_dir / "connectivity_per_step.json").write_text(json.dumps([
+        {"selector": "random_110", "budget_pct": 20, "step": 8, "case_tag": "background_change_aaa", "split": "online_heldout", "components": 100},
+    ]))
+
+    # E5 ext-heldout + routing-heldout
+    eh_dir = h8_run / "H8" / "shards" / "ext-heldout-768"
+    pe, he = save_png(eh_dir, "heldout/tea_020/output.png", pert)
+    (eh_dir / "requests.json").write_text(json.dumps([
+        dict(resolution=768, split="online_heldout", ratio=0.2, repetition=0, source_id="s_bg",
+             case_tag="background_change_aaa", arm="tea_020", request_wall_ms=520.0,
+             full_steps=18, sparse_steps=0, reuse_steps=10, png=pe, png_sha256=he),
+    ]))
+    rh_dir = h8_run / "H8" / "shards" / "routing-heldout-768"
+    (rh_dir / "routing_summary.json").write_text(json.dumps({
+        "k_mid": 613, "cal3_routed_ks": {"cal_0": 921}, "heldout_routed_counts": {"460": 30, "921": 18},
+    }))
+
+    json_out = tmp_path / "h8_summary.json"
+    assert summ.main([str(h8_run), "--ref-run", str(ref_dir), "--json-out", str(json_out), "--quiet"]) == 0
+    md_text = (h8_run / "paper_summary.md").read_text(encoding="utf-8")
+    for expected in (
+        "## 8. H8 Hopper Diagnostics & Follow-ups",
+        "### 8.1 E1 Step-10 Kernel Breakdown",
+        "### 8.2 E2 Qwen Hopper-Native Masked",
+        "H4 Transfer Check (Qwen Masked",
+        "qwen_768:online_kb_masked",
+        "### 8.3 E3 FLUX 1536px Warm Session Replay",
+        "### 8.4 E4 Selector Ablations",
+        "Active Mask Jaccard Overlap",
+        "### 8.5 E5 External Baselines & Routing",
+        "### 8.6 Per-Task-Type Stratified Breakdown",
+        "background_change",
+        "color_alter",
+        "ssim=",
+    ):
+        assert expected in md_text, f"missing {expected!r} in paper_summary.md"

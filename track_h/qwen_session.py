@@ -15,10 +15,11 @@ def _check_session_branch(arena, name, length, mask):
 
 
 class H20QwenDenoiser(QwenSparseDenoiser):
-    def __init__(self, pipeline, config, *, variant, forced=None, session=None):
+    def __init__(self, pipeline, config, *, variant, forced=None, session=None, compact_attention="varlen"):
         graph = variant == "graph"
         super().__init__(pipeline, config, mode="ready", freeze_text=True,
-                         joint_cfg=variant != "serial", graph=variant != "serial", online=True)
+                         joint_cfg=variant != "serial", graph=variant != "serial", online=True,
+                         compact_attention=compact_attention)
         self.graph = graph
         self.eager_joint = variant == "eager"
         self.forced = forced
@@ -54,7 +55,9 @@ class H20QwenDenoiser(QwenSparseDenoiser):
                 if self.step == 0 and not self.branch_order:
                     masks = {name: value[1] for name, value in self.conditions.items()}
                     lengths = {name: value[0] for name, value in self.conditions.items()}
-                    self.arena = QwenCacheArena(masks, lengths)
+                    self.arena = QwenCacheArena(
+                        masks, lengths, attention=getattr(self, "compact_attention", "varlen"),
+                    )
                     for state in self.branches.values():
                         state.cache.reset_request()
                 elif len(self.branch_order) == (0 if self.step == -1 else 1):

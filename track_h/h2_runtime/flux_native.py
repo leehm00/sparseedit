@@ -185,7 +185,8 @@ def verify_gpu(uuid, *, worker_active=False, allow_self=False):
 def native_worker(
     model_path, *, gpu_uuid, dense_graph=False, paper_budget=False, paper_joint=False,
     profile=False, route=False, session="off", cache_backend=None, cache_config=None, source_root=None,
-    encoder_residency="resident", stage_memory=False,
+    encoder_residency="resident", stage_memory=False, attention_backend=None,
+    profile_step=None, profile_dir=None,
 ):
     """Keep the proven BF16, all-resident native worker on the inherited GPU."""
     verify_gpu(gpu_uuid, allow_self=True)
@@ -207,6 +208,12 @@ def native_worker(
         "SPARSEEDIT_FLUX_ENCODER_RESIDENCY": encoder_residency,
         "SPARSEEDIT_FLUX_STAGE_MEMORY": str(int(stage_memory)),
     }
+    if attention_backend is not None:
+        env["DIFFUSION_ATTENTION_BACKEND"] = str(attention_backend)
+        env["VLLM_OMNI_ATTENTION_BACKEND"] = str(attention_backend)
+    if profile_step is not None and profile_dir is not None:
+        env["SPARSEEDIT_PROFILE_STEP"] = str(int(profile_step))
+        env["SPARSEEDIT_PROFILE_DIR"] = str(Path(profile_dir).resolve())
     with patch.dict(os.environ, env):
         sys.path.insert(0, str(source))
         try:

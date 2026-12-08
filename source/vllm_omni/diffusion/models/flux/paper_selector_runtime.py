@@ -1330,9 +1330,18 @@ def _diffuse_sparseedit_paper_original(
     request_succeeded = False
     prewarm_done = startup_metadata is not None
     prewarm_metadata = startup_metadata
+    profile_step_env = os.environ.get("SPARSEEDIT_PROFILE_STEP")
+    profile_dir_env = os.environ.get("SPARSEEDIT_PROFILE_DIR")
+    profile_target_step = int(profile_step_env) if (profile_step_env and profile_dir_env) else None
+    step_profiler_cm = None
     try:
         with pipeline.progress_bar(total=len(timesteps)) as progress:
             for step, t in enumerate(timesteps):
+                if profile_target_step is not None and step == profile_target_step:
+                    from .step_profiler import flux_step_profiler_context
+
+                    step_profiler_cm = flux_step_profiler_context(step, label=f"flux_{variant}")
+                    step_profiler_cm.__enter__()
                 pipeline._current_timestep = t
                 refresh = bool(
                     step >= warmup
@@ -1492,6 +1501,9 @@ def _diffuse_sparseedit_paper_original(
                             (capture_start_event, capture_end_event)
                         )
                     online_previous_timestep = controller_times[step]
+                    if step_profiler_cm is not None:
+                        step_profiler_cm.__exit__(None, None, None)
+                        step_profiler_cm = None
                     progress.update()
                     continue
                 local_weight = (
@@ -2240,6 +2252,9 @@ def _diffuse_sparseedit_paper_original(
                     latents=latents,
                     prompt_embeds=prompt_embeds,
                 )
+                if step_profiler_cm is not None:
+                    step_profiler_cm.__exit__(None, None, None)
+                    step_profiler_cm = None
                 progress.update()
         if serial_mode in TAIL_PREWARM_MODES:
             from .budget_prewarm import prewarm_budget_menu, prewarm_menu_needed
@@ -2286,6 +2301,11 @@ def _diffuse_sparseedit_paper_original(
     finally:
         execution_error = sys.exception()
         cleanup_error = None
+        if step_profiler_cm is not None:
+            try:
+                step_profiler_cm.__exit__(*sys.exc_info())
+            finally:
+                step_profiler_cm = None
 
         def release_resource(action):
             nonlocal cleanup_error, request_succeeded

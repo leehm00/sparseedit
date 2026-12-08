@@ -327,7 +327,7 @@ class QwenSparseDenoiser:
             if plan is None:
                 if call.get("attention_kwargs") or call.get("controlnet_block_samples") is not None:
                     raise ValueError("compact Qwen graph requires unmodified attention and no ControlNet")
-                if (self.graph and self.compact_attention == "varlen" and self._graph_pool is None):
+                if (self.graph and (self.compact_attention == "varlen" or self.online) and self._graph_pool is None):
                     self._graph_pool = torch.cuda.graph_pool_handle()
                 plan = QwenCompactPlan(
                     self.pipeline.transformer, self.arena, self.full_img_shapes,

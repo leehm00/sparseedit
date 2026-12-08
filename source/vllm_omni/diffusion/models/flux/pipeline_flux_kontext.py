@@ -582,73 +582,87 @@ class FluxKontextPipeline(
                 dense_graphs = self._track_a_dense_graphs = DenseBaselineGraphs()
             dense_before = dense_graphs.replay_counts()
 
+        profile_step_env = os.environ.get("SPARSEEDIT_PROFILE_STEP")
+        profile_dir_env = os.environ.get("SPARSEEDIT_PROFILE_DIR")
+        profile_target_step = int(profile_step_env) if (profile_step_env and profile_dir_env) else None
+
         self.scheduler.set_begin_index(0)
         with self.progress_bar(total=len(timesteps)) as pbar:
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue
 
-                self._current_timestep = t
-                latent_model_input = latents
-                if image_latents is not None:
-                    latent_model_input = torch.cat([latents, image_latents], dim=1)
-                timestep = t.expand(latents.shape[0]).to(device=latents.device, dtype=latents.dtype)
+                if profile_target_step is not None and i == profile_target_step:
+                    from .step_profiler import flux_step_profiler_context
 
-                positive_kwargs = {
-                    "hidden_states": latent_model_input,
-                    "timestep": timestep / 1000,
-                    "guidance": guidance,
-                    "pooled_projections": pooled_prompt_embeds,
-                    "encoder_hidden_states": prompt_embeds,
-                    "txt_ids": text_ids,
-                    "img_ids": latent_ids,
-                    "joint_attention_kwargs": self.joint_attention_kwargs,
-                    "return_dict": False,
-                }
-                negative_kwargs = None
-                if do_true_cfg:
-                    negative_kwargs = {
+                    step_cm = flux_step_profiler_context(
+                        i, label="flux_dense_graph" if dense_graphs is not None else "flux_dense",
+                    )
+                else:
+                    step_cm = nullcontext()
+
+                with step_cm:
+                    self._current_timestep = t
+                    latent_model_input = latents
+                    if image_latents is not None:
+                        latent_model_input = torch.cat([latents, image_latents], dim=1)
+                    timestep = t.expand(latents.shape[0]).to(device=latents.device, dtype=latents.dtype)
+
+                    positive_kwargs = {
                         "hidden_states": latent_model_input,
                         "timestep": timestep / 1000,
                         "guidance": guidance,
-                        "pooled_projections": negative_pooled_prompt_embeds,
-                        "encoder_hidden_states": negative_prompt_embeds,
-                        "txt_ids": negative_text_ids,
+                        "pooled_projections": pooled_prompt_embeds,
+                        "encoder_hidden_states": prompt_embeds,
+                        "txt_ids": text_ids,
                         "img_ids": latent_ids,
                         "joint_attention_kwargs": self.joint_attention_kwargs,
                         "return_dict": False,
                     }
-
-                if dense_graphs is None:
-                    noise_pred = self.predict_noise_maybe_with_cfg(
-                        do_true_cfg,
-                        true_cfg_scale,
-                        positive_kwargs,
-                        negative_kwargs,
-                        cfg_normalize=False,
-                        output_slice=latents.size(1),
-                    )
-                else:
-                    positive = dense_graphs.forward("positive", self.predict_noise, positive_kwargs)
-                    positive = positive[:, :latents.size(1)]
+                    negative_kwargs = None
                     if do_true_cfg:
-                        negative = dense_graphs.forward("negative", self.predict_noise, negative_kwargs)
-                        noise_pred = self.combine_cfg_noise(
-                            positive, negative[:, :latents.size(1)], true_cfg_scale, cfg_normalize=False,
+                        negative_kwargs = {
+                            "hidden_states": latent_model_input,
+                            "timestep": timestep / 1000,
+                            "guidance": guidance,
+                            "pooled_projections": negative_pooled_prompt_embeds,
+                            "encoder_hidden_states": negative_prompt_embeds,
+                            "txt_ids": negative_text_ids,
+                            "img_ids": latent_ids,
+                            "joint_attention_kwargs": self.joint_attention_kwargs,
+                            "return_dict": False,
+                        }
+
+                    if dense_graphs is None:
+                        noise_pred = self.predict_noise_maybe_with_cfg(
+                            do_true_cfg,
+                            true_cfg_scale,
+                            positive_kwargs,
+                            negative_kwargs,
+                            cfg_normalize=False,
+                            output_slice=latents.size(1),
                         )
                     else:
-                        noise_pred = positive
+                        positive = dense_graphs.forward("positive", self.predict_noise, positive_kwargs)
+                        positive = positive[:, :latents.size(1)]
+                        if do_true_cfg:
+                            negative = dense_graphs.forward("negative", self.predict_noise, negative_kwargs)
+                            noise_pred = self.combine_cfg_noise(
+                                positive, negative[:, :latents.size(1)], true_cfg_scale, cfg_normalize=False,
+                            )
+                        else:
+                            noise_pred = positive
 
-                latents = self.scheduler_step_maybe_with_cfg(noise_pred, t, latents, do_true_cfg)
+                    latents = self.scheduler_step_maybe_with_cfg(noise_pred, t, latents, do_true_cfg)
 
-                if callback_on_step_end is not None:
-                    callback_kwargs = {}
-                    for k in callback_on_step_end_tensor_inputs:
-                        callback_kwargs[k] = locals()[k]
-                    callback_outputs = callback_on_step_end(self, i, t, callback_kwargs)
+                    if callback_on_step_end is not None:
+                        callback_kwargs = {}
+                        for k in callback_on_step_end_tensor_inputs:
+                            callback_kwargs[k] = locals()[k]
+                        callback_outputs = callback_on_step_end(self, i, t, callback_kwargs)
 
-                    latents = callback_outputs.pop("latents", latents)
-                    prompt_embeds = callback_outputs.pop("prompt_embeds", prompt_embeds)
+                        latents = callback_outputs.pop("latents", latents)
+                        prompt_embeds = callback_outputs.pop("prompt_embeds", prompt_embeds)
 
                 pbar.update()
         if dense_graphs is not None:

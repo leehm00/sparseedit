@@ -27,6 +27,16 @@ WORKLOAD_PRIORITY = {
     "H3-1024": 10,
     "H6-qwen-768": 11,
     "H5": 12,
+    "H8-selector-a-768": 20,
+    "H8-selector-b-768": 21,
+    "H8-ext-heldout-768": 22,
+    "H8-routing-heldout-768": 23,
+    "H8-qwen-masked-1024": 24,
+    "H8-flux-warm-1536": 25,
+    "H8-qwen-masked-768": 26,
+    "H8-diag-flux-1024": 27,
+    "H8-diag-qwen-1024": 28,
+    "H8-diag-longcat-1024": 29,
 }
 
 

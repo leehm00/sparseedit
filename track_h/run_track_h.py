@@ -24,6 +24,7 @@ from h20_assets import DEFAULT_DATASET, asset_png, prepared_assets
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 LOCK_ROOT = Path("/tmp")
+DEFAULT_STAGES = ("H1", "H2", "H3", "H4", "H6", "H7")
 STAGES = {
     "H1": {"model": "qwen", "resolutions": [768, 1024],
            "fixed_arms": ["dense", "dense_graph", "direct", "ready", "cond_persist_b1", "varlen_joint_cfg_b2"],
@@ -58,6 +59,19 @@ STAGES = {
                {"key": "teacache-toca-768", "model": "flux", "resolution": 768},
                {"key": "ras-regione-768", "model": "flux", "resolution": 768},
                {"key": "routing-768", "model": "flux", "resolution": 768},
+           ]},
+    "H8": {"models": ["qwen", "flux", "longcat"], "resolutions": [768, 1024, 1536],
+           "shards": [
+               {"key": "selector-a-768", "model": "flux", "resolution": 768},
+               {"key": "selector-b-768", "model": "flux", "resolution": 768},
+               {"key": "ext-heldout-768", "model": "flux", "resolution": 768},
+               {"key": "routing-heldout-768", "model": "flux", "resolution": 768},
+               {"key": "qwen-masked-768", "model": "qwen", "resolution": 768},
+               {"key": "qwen-masked-1024", "model": "qwen", "resolution": 1024},
+               {"key": "flux-warm-1536", "model": "flux", "resolution": 1536},
+               {"key": "diag-qwen-1024", "model": "qwen", "resolution": 1024},
+               {"key": "diag-flux-1024", "model": "flux", "resolution": 1024},
+               {"key": "diag-longcat-1024", "model": "longcat", "resolution": 1024},
            ]},
 }
 DEFAULT_MODELS = {
@@ -260,11 +274,13 @@ def run(args, stages, plan, assets):
                 with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
-                    if stage == "H6":
+                    if stage in ("H6", "H8"):
                         cmd.extend((
                             "--qwen-model", str(Path(plan["model_paths"]["qwen"]).resolve()),
                             "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),
                         ))
+                        if stage == "H8":
+                            cmd.extend(("--longcat-model", str(Path(plan["model_paths"]["longcat"]).resolve())))
                     elif stage != "H4":
                         model = plan["stages"][stage]["model"]
                         cmd.extend(("--model", str(Path(plan["model_paths"][model]).resolve())))
@@ -544,7 +560,7 @@ def main(argv=None):
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET, help="local GEdit-Bench Arrow snapshot")
     parser.add_argument("--assets", type=Path, help="verified v5 assets directory including the frozen PNGs")
     parser.add_argument("--ncu", action="store_true", help="collect optional hardware counters for Qwen step 10")
-    parser.add_argument("--stages", nargs="+", choices=tuple(STAGES), default=list(STAGES))
+    parser.add_argument("--stages", nargs="+", choices=tuple(STAGES), default=list(DEFAULT_STAGES))
     parser.add_argument("--run-mode", choices=("cal3", "formal"), default="formal")
     for name, path in DEFAULT_MODELS.items():
         parser.add_argument(f"--{name}-model", default=path)

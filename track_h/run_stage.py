@@ -243,17 +243,27 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
     from track_h_qwen.frozen.qwen_image.sparseedit_native_pipeline import QwenSparseDenoiser
     from track_h_qwen.frozen.qwen_image.sparseedit_native_runtime import QwenSparseEditConfig
 
-    online = arm in ("online_kb", "online_serial", "forced_graph", "forced_eager", "forced_serial")
-    joint = arm in ("varlen_joint_cfg_b2", "masked_joint_cfg_b2", "online_kb", "forced_graph", "forced_eager")
-    graph = joint and arm != "forced_eager"
-    compact_attention = "masked" if arm == "masked_joint_cfg_b2" else "varlen"
+    online = arm in (
+        "online_kb", "online_kb_masked", "online_serial",
+        "forced_graph", "forced_graph_masked", "forced_eager", "forced_eager_masked", "forced_serial",
+    )
+    joint = arm in (
+        "varlen_joint_cfg_b2", "masked_joint_cfg_b2", "online_kb", "online_kb_masked",
+        "forced_graph", "forced_graph_masked", "forced_eager", "forced_eager_masked",
+    )
+    graph = joint and arm not in ("forced_eager", "forced_eager_masked")
+    compact_attention = "masked" if arm in (
+        "masked_joint_cfg_b2", "online_kb_masked", "forced_graph_masked", "forced_eager_masked",
+    ) else "varlen"
     config = QwenSparseEditConfig(ratio=ratio)
     mode = "direct" if arm == "direct" else "ready"
     if online:
         from qwen_session import H20QwenDenoiser
 
         variant = "graph" if graph else "eager" if joint else "serial"
-        denoiser = H20QwenDenoiser(pipeline, config, variant=variant, forced=forced, session=session)
+        denoiser = H20QwenDenoiser(
+            pipeline, config, variant=variant, forced=forced, session=session, compact_attention=compact_attention,
+        )
     else:
         denoiser = QwenSparseDenoiser(pipeline, config, mode=mode, freeze_text=joint or arm == "cond_persist_b1",
                                       graph=graph, joint_cfg=joint, compact_attention=compact_attention)
@@ -292,8 +302,9 @@ def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace
     replays = metadata["graph_replays"]
     if graph:
         expected = {"joint": sparse_steps}
+        require_pool = compact_attention == "varlen" or online
         if metadata["compact_attention"] != compact_attention or (
-            compact_attention == "varlen" and not metadata["shared_graph_pool"]
+            require_pool and not metadata["shared_graph_pool"]
         ):
             raise ValueError(
                 f"Qwen {arm} attention or shared pool differs: "
@@ -449,13 +460,19 @@ def _verify_qwen_session_outputs(root, observed):
     }
 
 
-def qwen_session_case(torch, pipeline, out, side, case):
+def qwen_session_case(
+    torch, pipeline, out, side, case, *, compact_attention="varlen", root_subdir="sessions", serial_dir=None,
+):
     from PIL import Image
     from score_h20_v5 import session_summary
     from track_h_qwen.frozen.qwen_image.sparseedit_native_trace import load_qwen_trace
 
-    root = out / "sessions" / str(side) / case["case_tag"]
+    if compact_attention not in ("varlen", "masked"):
+        raise ValueError(f"unsupported Qwen session compact_attention: {compact_attention!r}")
+    root = out / root_subdir / str(side) / case["case_tag"]
     observed = {}
+    eager_arm = "forced_eager_masked" if compact_attention == "masked" else "forced_eager"
+    graph_arm = "forced_graph_masked" if compact_attention == "masked" else "forced_graph"
     with Image.open(case["input_path"]) as raw, raw.convert("RGB").resize((side, side)) as image:
         session = {}
         try:
@@ -469,14 +486,18 @@ def qwen_session_case(torch, pipeline, out, side, case):
                 observed[name] = {"request_wall_ms": wall, "png_sha256": sha(target / "output.png"), **timing}
                 return trace, read(target / "execution.json")
 
-            serial_path = out / str(side) / "online_cal3/k20/rep0" / case["case_tag"] / "online_serial"
+            serial_path = (
+                Path(serial_dir)
+                if serial_dir is not None
+                else out / str(side) / "online_cal3/k20/rep0" / case["case_tag"] / "online_serial"
+            )
             serial_trace = load_qwen_trace(serial_path / "trace.json")
             decisions = read(serial_path / "execution.json")["budget"]["steps"]
             forced = list(zip(serial_trace.steps, decisions, strict=True))
             serial, _ = run("forced_serial", "forced_serial", forced=forced)
-            eager, _ = run("forced_eager", "forced_eager", forced=forced)
-            cold, _ = run("cold", "forced_graph", forced=forced, use_session=True)
-            hot = [run(f"hot{index}", "forced_graph", forced=forced, use_session=True)[0]
+            eager, _ = run("forced_eager", eager_arm, forced=forced)
+            cold, _ = run("cold", graph_arm, forced=forced, use_session=True)
+            hot = [run(f"hot{index}", graph_arm, forced=forced, use_session=True)[0]
                    for index in range(1, 4)]
             if not all(fixed_mask_identity(applied, serial) for applied in (eager, cold, *hot)):
                 raise ValueError("Qwen forced cold/warm traces differ from their serial reference")
@@ -494,7 +515,10 @@ def qwen_session_case(torch, pipeline, out, side, case):
             torch.cuda.empty_cache()
     summary = session_summary(observed["forced_eager"], observed["cold"], [observed[f"hot{i}"] for i in range(1, 4)])
     return {"model": "qwen", "resolution": side, "source_id": case["source_pixel_sha256"],
-            "case_tag": case["case_tag"], "arm": "online_kb", "protocol": "forced matched online trajectory",
+            "case_tag": case["case_tag"],
+            "arm": "online_kb_masked" if compact_attention == "masked" else "online_kb",
+            "compact_attention": compact_attention,
+            "protocol": "forced matched online trajectory",
             "correctness": {"trace_equal": True, "finite": True, **output_check, "paths": {
                 name: str((root / name / "output.png").relative_to(out)) for name in ("forced_serial", "cold")
             }}, "requests": observed, **summary}
@@ -870,13 +894,17 @@ def longcat(out, model, formal):
 
 
 def execute(args, out):
-    if args.stage in ("H6", "H7"):
+    if args.stage in ("H6", "H7", "H8"):
         entries = STAGES[args.stage]["shards"]
         if args.shard is not None:
             entry = next(e for e in entries if e["key"] == args.shard)
             model_path = (
                 args.model
-                or (args.qwen_model if entry["model"] == "qwen" else args.flux_model)
+                or (
+                    args.qwen_model if entry["model"] == "qwen"
+                    else args.longcat_model if entry["model"] == "longcat"
+                    else args.flux_model
+                )
             )
             if model_path is None:
                 raise ValueError(f"{args.stage} shard {args.shard} requires --model")
@@ -884,16 +912,24 @@ def execute(args, out):
                 from h6_ablations import execute_h6
 
                 return execute_h6(entry["key"], out, model_path, args.mode == "formal")
-            from h7_baselines import execute_h7
+            if args.stage == "H7":
+                from h7_baselines import execute_h7
 
-            return execute_h7(entry["key"], out, model_path, args.mode == "formal")
+                return execute_h7(entry["key"], out, model_path, args.mode == "formal")
+            from h8_hopper_followups import execute_h8
 
-        rows, summaries = [], {}
+            return execute_h8(entry["key"], out, model_path, args.mode == "formal")
+
+        from gpu_pool import _rewrite_session_entry
+
+        rows, sessions, summaries = [], [], {}
         for entry in entries:
             if args.resolution is not None and entry["resolution"] != args.resolution:
                 continue
             model_path = (
-                args.qwen_model if entry["model"] == "qwen" else (args.flux_model or args.model)
+                args.qwen_model if entry["model"] == "qwen"
+                else args.longcat_model if entry["model"] == "longcat"
+                else (args.flux_model or args.model)
             )
             if model_path is None:
                 raise ValueError(f"{args.stage} shard {entry['key']} requires model path")
@@ -902,21 +938,31 @@ def execute(args, out):
                 from h6_ablations import execute_h6
 
                 status = execute_h6(entry["key"], shard_out, model_path, args.mode == "formal")
-            else:
+            elif args.stage == "H7":
                 from h7_baselines import execute_h7
 
                 status = execute_h7(entry["key"], shard_out, model_path, args.mode == "formal")
+            else:
+                from h8_hopper_followups import execute_h8
+
+                status = execute_h8(entry["key"], shard_out, model_path, args.mode == "formal")
             if status != "PASS":
                 return status
+            rel = Path("shards") / entry["key"]
             req_path = shard_out / "requests.json"
             if req_path.is_file():
-                rel = Path("shards") / entry["key"]
                 for row in read(req_path):
                     rows.append({**row, "png": (rel / row["png"]).as_posix()})
+            sess_path = shard_out / "sessions.json"
+            if sess_path.is_file():
+                for entry_sess in read(sess_path):
+                    sessions.append(_rewrite_session_entry(entry_sess, rel))
             sum_path = shard_out / "summary.json"
             if sum_path.is_file():
                 summaries[entry["key"]] = read(sum_path)
         write(out / "requests.json", rows)
+        if sessions:
+            write(out / "sessions.json", sessions)
         if summaries:
             write(out / "summary.json", summaries)
         return "PASS"
@@ -950,6 +996,7 @@ def main():
     parser.add_argument("--model", type=Path)
     parser.add_argument("--qwen-model", type=Path)
     parser.add_argument("--flux-model", type=Path)
+    parser.add_argument("--longcat-model", type=Path)
     parser.add_argument("--mode", required=True, choices=("cal3", "formal"))
     parser.add_argument("--resolution", type=int)
     parser.add_argument("--shard")
