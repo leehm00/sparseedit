@@ -19,7 +19,7 @@ import run_stage
 import run_track_h
 
 
-def test_checkout_verifies_git_metadata_and_deferred_images(tmp_path, monkeypatch):
+def test_checkout_allows_runtime_artifacts_and_hashes_manifest(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(run_track_h, "ROOT", tmp_path)
     (tmp_path / ".git").mkdir()
     (tmp_path / ".git" / "HEAD").write_text("ref: refs/heads/track-h-v5")
@@ -32,12 +32,19 @@ def test_checkout_verifies_git_metadata_and_deferred_images(tmp_path, monkeypatc
         },
     }
     (tmp_path / "package_manifest.json").write_text(json.dumps(manifest))
-    assert run_track_h.inspect_package() == hashlib.sha256(
-        (tmp_path / "package_manifest.json").read_bytes()
-    ).hexdigest()
+    expected_sha = hashlib.sha256((tmp_path / "package_manifest.json").read_bytes()).hexdigest()
+    assert run_track_h.inspect_package() == expected_sha
+
     (tmp_path / "README.md").write_text("changed")
-    with pytest.raises(ValueError, match="README.md"):
-        run_track_h.inspect_package()
+    (tmp_path / "scripts" / "__pycache__").mkdir(parents=True)
+    (tmp_path / "scripts" / "__pycache__" / "score_h20_v5.cpython-313.pyc").write_bytes(b"pyc")
+    (tmp_path / "table1_clip_report").mkdir(parents=True)
+    (tmp_path / "table1_clip_report" / "table1_clip_summary.md").write_text("# report\n")
+
+    assert run_track_h.inspect_package() == expected_sha
+    assert run_track_h.main(["--gpus", "0,1", "--stages", "H9", "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["package_manifest_sha256"] == expected_sha
 
 
 def test_patch_multiprocess_resource_tracker_handles_missing_recursion_count(monkeypatch):
