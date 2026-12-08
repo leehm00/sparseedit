@@ -652,7 +652,13 @@ def _diffuse_sparseedit_paper_original(
         from .paper_budget import TensorBudgetController
 
         native_sigmas = [*flow_times, *(_sigma_value(sigma) for sigma in sigmas[len(timesteps):])]
-        paper_budget = TensorBudgetController(native_sigmas)
+        raw_scale = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_BUDGET_SCALE", "").strip()
+        raw_max_reuse = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_MAX_CONSECUTIVE_REUSE", "").strip()
+        paper_budget = TensorBudgetController(
+            native_sigmas,
+            budget_scale=float(raw_scale) if raw_scale else 1.0,
+            max_consecutive_reuse=int(raw_max_reuse) if raw_max_reuse else None,
+        )
     warmup_flow_time = _sigma_value(sigmas[warmup])
     if not math.isfinite(warmup_flow_time) or warmup_flow_time <= 0.0:
         raise ValueError(

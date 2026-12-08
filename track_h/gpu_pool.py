@@ -37,6 +37,11 @@ WORKLOAD_PRIORITY = {
     "H8-diag-flux-1024": 27,
     "H8-diag-qwen-1024": 28,
     "H8-diag-longcat-1024": 29,
+    "H9-ext-heldout-1024": 30,
+    "H9-qwen-budget-1024": 31,
+    "H9-longcat-budget-1024": 32,
+    "H9-flux-pareto-1024": 33,
+    "H9-flux-pareto-768": 34,
 }
 
 

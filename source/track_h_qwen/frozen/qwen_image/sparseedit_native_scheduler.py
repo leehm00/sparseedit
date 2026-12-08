@@ -33,8 +33,10 @@ select_paper_tokens = _SELECTOR.select_paper_tokens
 class QwenOnlinePolicy:
     """Use the fixed W8 K+B controller with native Qwen sigma and velocity."""
 
-    def __init__(self, sigmas):
-        self.controller = TensorBudgetController(sigmas)
+    def __init__(self, sigmas, *, budget_scale: float = 1.0, max_consecutive_reuse: int | None = None):
+        self.controller = TensorBudgetController(
+            sigmas, budget_scale=budget_scale, max_consecutive_reuse=max_consecutive_reuse,
+        )
         self.warmup = CleanPredictionWarmupState()
         self.route = None
         self.active_count = None

@@ -238,31 +238,40 @@ def qwen_dense(torch, pipeline, options, image, prompt, path, graph):
                   "peak_reserved_bytes": torch.cuda.max_memory_reserved()}
 
 
-def qwen_sparse(torch, pipeline, options, image, prompt, path, ratio, arm, trace, *, forced=None, session=None):
+def qwen_sparse(
+    torch, pipeline, options, image, prompt, path, ratio, arm, trace,
+    *, forced=None, session=None, online_budget_scale: float = 1.0, online_max_consecutive_reuse: int | None = None,
+):
     from track_h_qwen.native import patch
     from track_h_qwen.frozen.qwen_image.sparseedit_native_pipeline import QwenSparseDenoiser
     from track_h_qwen.frozen.qwen_image.sparseedit_native_runtime import QwenSparseEditConfig
 
-    online = arm in (
-        "online_kb", "online_kb_masked", "online_serial",
+    online = arm.startswith("online_kb") or arm in (
+        "online_serial",
         "forced_graph", "forced_graph_masked", "forced_eager", "forced_eager_masked", "forced_serial",
     )
-    joint = arm in (
-        "varlen_joint_cfg_b2", "masked_joint_cfg_b2", "online_kb", "online_kb_masked",
+    joint = arm.startswith("online_kb") or arm in (
+        "varlen_joint_cfg_b2", "masked_joint_cfg_b2",
         "forced_graph", "forced_graph_masked", "forced_eager", "forced_eager_masked",
     )
     graph = joint and arm not in ("forced_eager", "forced_eager_masked")
-    compact_attention = "masked" if arm in (
+    compact_attention = "masked" if (arm.endswith("_masked") or arm in (
         "masked_joint_cfg_b2", "online_kb_masked", "forced_graph_masked", "forced_eager_masked",
-    ) else "varlen"
+    )) else "varlen"
     config = QwenSparseEditConfig(ratio=ratio)
     mode = "direct" if arm == "direct" else "ready"
     if online:
         from qwen_session import H20QwenDenoiser
 
         variant = "graph" if graph else "eager" if joint else "serial"
+        online_kwargs = {}
+        if online_budget_scale != 1.0:
+            online_kwargs["online_budget_scale"] = online_budget_scale
+        if online_max_consecutive_reuse is not None:
+            online_kwargs["online_max_consecutive_reuse"] = online_max_consecutive_reuse
         denoiser = H20QwenDenoiser(
             pipeline, config, variant=variant, forced=forced, session=session, compact_attention=compact_attention,
+            **online_kwargs,
         )
     else:
         denoiser = QwenSparseDenoiser(pipeline, config, mode=mode, freeze_text=joint or arm == "cond_persist_b1",
@@ -894,7 +903,7 @@ def longcat(out, model, formal):
 
 
 def execute(args, out):
-    if args.stage in ("H6", "H7", "H8"):
+    if args.stage in ("H6", "H7", "H8", "H9"):
         entries = STAGES[args.stage]["shards"]
         if args.shard is not None:
             entry = next(e for e in entries if e["key"] == args.shard)
@@ -916,9 +925,13 @@ def execute(args, out):
                 from h7_baselines import execute_h7
 
                 return execute_h7(entry["key"], out, model_path, args.mode == "formal")
-            from h8_hopper_followups import execute_h8
+            if args.stage == "H8":
+                from h8_hopper_followups import execute_h8
 
-            return execute_h8(entry["key"], out, model_path, args.mode == "formal")
+                return execute_h8(entry["key"], out, model_path, args.mode == "formal")
+            from h9_paper_closure import execute_h9
+
+            return execute_h9(entry["key"], out, model_path, args.mode == "formal")
 
         from gpu_pool import _rewrite_session_entry
 
@@ -942,10 +955,14 @@ def execute(args, out):
                 from h7_baselines import execute_h7
 
                 status = execute_h7(entry["key"], shard_out, model_path, args.mode == "formal")
-            else:
+            elif args.stage == "H8":
                 from h8_hopper_followups import execute_h8
 
                 status = execute_h8(entry["key"], shard_out, model_path, args.mode == "formal")
+            else:
+                from h9_paper_closure import execute_h9
+
+                status = execute_h9(entry["key"], shard_out, model_path, args.mode == "formal")
             if status != "PASS":
                 return status
             rel = Path("shards") / entry["key"]

@@ -2891,7 +2891,7 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
         return "FLUX.1 Kontext Dev"
     if st == "H3":
         return "LongCat-Image-Edit"
-    if st in ("H6", "H8"):
+    if st in ("H6", "H8", "H9"):
         png_rel = str(row.get("png") or "").lower()
         spl_l = str(row.get("split") or "").lower()
         arm_l = str(row.get("arm") or "").lower()
@@ -2899,12 +2899,14 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
             "longcat" in png_rel
             or "longcat" in spl_l
             or arm_l in ("sparse_graph", "sparse_graph_sidestream")
+            or (arm_l.startswith("online_kb_b") and not arm_l.endswith("_masked") and "qwen" not in png_rel)
         ):
             return "LongCat-Image-Edit"
         if (
             "qwen" in png_rel
             or "qwen" in spl_l
             or spl_l == "h6_trajectory"
+            or arm_l.endswith("_masked")
             or arm_l in (
                 "masked_joint_cfg_b2",
                 "varlen_joint_cfg_b2",
@@ -2933,9 +2935,9 @@ def _parse_schema_d_track_h(
     assets_dir: Path,
     gedit_dataset: Path | None,
 ) -> list[CandidateConfig]:
-    """Parse Track H v5 / H8 runs (H1, H2, H3, H6, H7, H8) into CandidateConfigs."""
+    """Parse Track H v5 / H8 / H9 runs (H1, H2, H3, H6, H7, H8, H9) into CandidateConfigs."""
     stage_requests: list[tuple[str, Path, list[dict[str, Any]]]] = []
-    for stage in ("H1", "H2", "H3", "H6", "H7", "H8"):
+    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9"):
         stage_dir = run_dir / stage
         if not stage_dir.is_dir():
             continue
@@ -3549,6 +3551,7 @@ def render_markdown_report(
     elapsed_s: float,
     show_table1_coverage: bool = True,
     lpips_status: str | None = None,
+    discover_qwen_ablations: bool = False,
 ) -> str:
     lines: list[str] = []
     mode_tag = "Discovery Audit" if discover_only else "Frozen CLIP Scoring Report"
@@ -3684,10 +3687,16 @@ def render_markdown_report(
                     t_rows,
                 ))
 
-    # 4. Track H v5 / H8 CLIP Summary (if --track-h-run provided)
+    # 4. Track H v5 / H8 (/ H9) CLIP Summary (if --track-h-run provided)
     th_scored = [g for g in scored_groups if g.schema == "track_h_v5"]
     if th_scored:
-        lines.append("\n## 4. Track H v5 / H8 Frozen CLIP Summary\n")
+        has_h9 = any(g.config_id.startswith("H9|") for g in th_scored)
+        sec4_title = (
+            "## 4. Track H v5 / H8 / H9 Frozen CLIP Summary"
+            if has_h9
+            else "## 4. Track H v5 / H8 Frozen CLIP Summary"
+        )
+        lines.append(f"\n{sec4_title}\n")
         th_rows: list[list[str]] = []
 
         def _th_sort_key(x: ScoredGroup):
@@ -3719,38 +3728,59 @@ def render_markdown_report(
             th_rows,
         ))
 
-    if show_table1_coverage and (discovered_dirs or any(c.schema != "track_h_v5" for c in all_configs)):
-        lines.append("\n## 5. Discovered Historical Run Directories\n")
+    if (show_table1_coverage or discover_qwen_ablations) and (discovered_dirs or any(c.schema != "track_h_v5" for c in all_configs)):
+        qwen_ablation_rows: list[list[str]] = []
+        ablation_pat = re.compile(
+            r"(ablat|locality|pointwise|routing|aggressive|conservative|no_avd|no_reuse|fixed_)",
+            re.IGNORECASE,
+        )
         by_dir: dict[Path, list[CandidateConfig]] = defaultdict(list)
         for c in all_configs:
             if c.schema != "track_h_v5":
                 by_dir[c.run_dir].append(c)
-        all_run_dirs = sorted(set(discovered_dirs) | set(by_dir))
-        inv_rows: list[list[str]] = []
-        for rd in all_run_dirs[:80]:
-            try:
-                rel_rd = str(rd.relative_to(data_root))
-            except ValueError:
-                rel_rd = str(rd)
-            cfgs = by_dir.get(rd, [])
-            if not cfgs:
-                inv_rows.append([rel_rd, "-", "-", "-", "-", "(no parsed configs)"])
-                continue
-            schemas = ",".join(sorted({c.schema for c in cfgs}))
-            models = ",".join(sorted({c.model or "-" for c in cfgs}))
-            benches = ",".join(sorted({c.benchmark or "-" for c in cfgs}))
-            cfgs_mode = ",".join(sorted({c.cfg_mode for c in cfgs}))
-            m_counts: dict[str, int] = defaultdict(int)
-            for c in cfgs:
-                m_counts[c.method or "?"] += 1
-            m_summary = ", ".join(f"{m}({cnt})" for m, cnt in sorted(m_counts.items()))
-            inv_rows.append([rel_rd, schemas, models, benches, cfgs_mode, m_summary])
-        lines.append(_md_table(
-            ["Run Dir", "Schema", "Model", "Benchmark", "CFG", "Methods (#Configs)"],
-            inv_rows,
-        ))
-        if len(all_run_dirs) > 80:
-            lines.append(f"... ({len(all_run_dirs) - 80} more)\n")
+        for rd in sorted(set(discovered_dirs) | set(by_dir)):
+            cfgs_here = by_dir.get(rd, [])
+            is_qwen_dir = ("qwen" in rd.name.lower()) or any(c.model == "Qwen-Image-Edit" for c in cfgs_here)
+            if is_qwen_dir and (
+                ablation_pat.search(rd.name)
+                or any(ablation_pat.search(c.config_id) for c in cfgs_here)
+            ):
+                png_cnt = sum((c.existing_candidate_pngs or 0) for c in cfgs_here) if cfgs_here else 0
+                cfg_ids = ", ".join(c.config_id for c in cfgs_here[:4])
+                if len(cfgs_here) > 4:
+                    cfg_ids += f", ... (+{len(cfgs_here) - 4})"
+                qwen_ablation_rows.append([str(rd), str(len(cfgs_here)), str(png_cnt), cfg_ids or "(unparsed dir)"])
+        if qwen_ablation_rows:
+            lines.append("\n## 4b. Candidate Qwen Ablation Directories (Table 2 Recovery)\n")
+            lines.append(_md_table(["Run Dir", "#Configs", "#PNGs", "Sample Configs"], qwen_ablation_rows))
+        if show_table1_coverage:
+            lines.append("\n## 5. Discovered Historical Run Directories\n")
+            all_run_dirs = sorted(set(discovered_dirs) | set(by_dir))
+            inv_rows: list[list[str]] = []
+            for rd in all_run_dirs[:80]:
+                try:
+                    rel_rd = str(rd.relative_to(data_root))
+                except ValueError:
+                    rel_rd = str(rd)
+                cfgs = by_dir.get(rd, [])
+                if not cfgs:
+                    inv_rows.append([rel_rd, "-", "-", "-", "-", "(no parsed configs)"])
+                    continue
+                schemas = ",".join(sorted({c.schema for c in cfgs}))
+                models = ",".join(sorted({c.model or "-" for c in cfgs}))
+                benches = ",".join(sorted({c.benchmark or "-" for c in cfgs}))
+                cfgs_mode = ",".join(sorted({c.cfg_mode for c in cfgs}))
+                m_counts: dict[str, int] = defaultdict(int)
+                for c in cfgs:
+                    m_counts[c.method or "?"] += 1
+                m_summary = ", ".join(f"{m}({cnt})" for m, cnt in sorted(m_counts.items()))
+                inv_rows.append([rel_rd, schemas, models, benches, cfgs_mode, m_summary])
+            lines.append(_md_table(
+                ["Run Dir", "Schema", "Model", "Benchmark", "CFG", "Methods (#Configs)"],
+                inv_rows,
+            ))
+            if len(all_run_dirs) > 80:
+                lines.append(f"... ({len(all_run_dirs) - 80} more)\n")
 
     if meta_index.warnings:
         lines.append("\n## 6. Warnings\n")
@@ -3791,8 +3821,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--benchmark-filter", default=None, help="Comma-separated benchmarks to include (GEdit-Bench,KontextBench).")
     p.add_argument("--method-filter", default=None, help="Comma-separated methods to include.")
     p.add_argument("--config-filter", default=None, help="Substring filter for config_id.")
-    p.add_argument("--stage-filter", default=None, help="Comma-separated Track H stage filter (e.g. H1,H2,H3,H8).")
+    p.add_argument("--stage-filter", default=None, help="Comma-separated Track H stage filter (e.g. H1,H2,H3,H8,H9).")
     p.add_argument("--split-filter", default=None, help="Comma-separated Track H split filter (e.g. online_heldout).")
+    p.add_argument("--arm-filter", default=None, help="Comma-separated Track H arm filter (e.g. online_kb,online_kb_b010).")
+    p.add_argument("--discover-qwen-ablations", action="store_true", help="Also scan --data-root (depth<=2) for surviving Qwen ablation PNG directories (for Table 2 recovery).")
     p.add_argument("--compute-lpips", action="store_true", help="Compute paired AlexNet LPIPS offline when summary LPIPS is missing.")
     p.add_argument("--lpips-alex-weights", type=Path, default=None, help="Explicit local path to alexnet-owt-7be5be79.pth.")
     p.add_argument("--limit-cases", type=int, default=None, help="Limit cases per config (for quick smoke validation).")
@@ -3828,6 +3860,27 @@ def main(argv: list[str] | None = None) -> int:
         explicit_runs,
         include_debug=args.include_debug,
     )
+    if args.discover_qwen_ablations:
+        abl_root = scan_root if scan_root is not None else Path("/data7/homie/data")
+        abl_pat = re.compile(
+            r"(ablat|locality|pointwise|routing|aggressive|conservative|no_avd|no_reuse|fixed_)",
+            re.IGNORECASE,
+        )
+        seen_disc = {p.resolve() for p in discovered_dirs}
+        if abl_root.is_dir():
+            for depth1 in sorted(abl_root.iterdir()):
+                if not depth1.is_dir():
+                    continue
+                cand_list = [depth1]
+                if "qwen" in depth1.name.lower() or "gedit" in depth1.name.lower() or "ablat" in depth1.name.lower():
+                    cand_list.extend(sorted(c for c in depth1.iterdir() if c.is_dir()))
+                for cand_d in cand_list:
+                    rc = cand_d.resolve()
+                    if "sparseedit-track-h" in rc.parts or (not args.include_debug and _is_debug_name(rc.name)):
+                        continue
+                    if rc not in seen_disc and abl_pat.search(rc.name) and ("qwen" in str(rc).lower() or "gedit" in str(rc).lower()):
+                        seen_disc.add(rc)
+                        discovered_dirs.append(rc)
     all_configs = parse_all_configs(discovered_dirs)
     for th_run in args.track_h_run:
         all_configs.extend(
@@ -3873,6 +3926,7 @@ def main(argv: list[str] | None = None) -> int:
             scored_groups=[],
             elapsed_s=time.monotonic() - t0,
             show_table1_coverage=show_table1_coverage,
+            discover_qwen_ablations=args.discover_qwen_ablations,
         )
         prefix = "table1_clip_discovery"
         (out_dir / f"{prefix}.md").write_text(md, encoding="utf-8")
@@ -3965,6 +4019,13 @@ def main(argv: list[str] | None = None) -> int:
             if c.schema != "track_h_v5"
             or (len(c.config_id.split("|")) >= 3 and c.config_id.split("|")[2].lower() in allowed_sp)
         ]
+    if args.arm_filter:
+        allowed_ar = {x.strip().lower() for x in args.arm_filter.split(",") if x.strip()}
+        to_score = [
+            c for c in to_score
+            if c.schema != "track_h_v5"
+            or (len(c.config_id.split("|")) >= 5 and c.config_id.split("|")[4].lower() in allowed_ar)
+        ]
 
     scorer = FrozenCLIPScorer(
         clip_spec,
@@ -4041,6 +4102,7 @@ def main(argv: list[str] | None = None) -> int:
         elapsed_s=time.monotonic() - t0,
         show_table1_coverage=show_table1_coverage,
         lpips_status=lpips_status,
+        discover_qwen_ablations=args.discover_qwen_ablations,
     )
 
     (out_dir / "table1_clip_summary.md").write_text(md, encoding="utf-8")

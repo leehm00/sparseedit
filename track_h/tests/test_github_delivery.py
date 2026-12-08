@@ -2160,4 +2160,328 @@ def test_score_table1_clip_offline_lpips_parity_and_fallback(tmp_path, monkeypat
     assert abs(val_off - val_ref) < 1e-6
 
 
+def test_calibrated_budget_controller_scaling_and_max_consecutive_reuse():
+    from track_h_qwen.frozen.flux.paper_budget import TensorBudgetController as QwenBudget
+    from vllm_omni.diffusion.models.flux.paper_budget import TensorBudgetController as FluxBudget
+    from track_h_qwen.frozen.qwen_image.sparseedit_native_scheduler import QwenOnlinePolicy
+    import torch
+
+    assert QwenBudget is not None
+    sigmas = [1.0 - i / 28.0 for i in range(29)]
+
+    # Default controller metadata sha256 must remain unchanged & identical across both copies
+    q_def = QwenBudget(sigmas)
+    f_def = FluxBudget(sigmas)
+    for step in range(8):
+        lat = torch.ones(1, 16, 8)
+        hist = [torch.ones(1, 16, 8), torch.ones(1, 16, 8)] if step >= 2 else []
+        q_def.decide(step, lat, hist)
+        f_def.decide(step, lat, hist)
+    q_def.bind_profile("aggressive")
+    f_def.bind_profile("aggressive")
+    q_def.decide(8, torch.ones(1, 16, 8), [torch.ones(1, 16, 8)] * 2, score=0.005)
+    f_def.decide(8, torch.ones(1, 16, 8), [torch.ones(1, 16, 8)] * 2, score=0.005)
+    m_q = q_def.metadata()
+    m_f = f_def.metadata()
+    assert m_q["sha256"] == m_f["sha256"]
+    assert "budget_scale" not in m_q
+    assert "max_consecutive_reuse" not in m_q
+
+    # Calibrated policy: half budget + max_consecutive_reuse=2 cap
+    policy = QwenOnlinePolicy(sigmas, budget_scale=0.5, max_consecutive_reuse=2)
+    ctrl = policy.controller
+    for step in range(8):
+        ctrl.decide(step, torch.ones(1, 16, 8), [])
+    ctrl.bind_profile("aggressive")
+    assert abs(ctrl.initial_budget - 0.010) < 1e-12
+
+    lat = torch.ones(1, 16, 8)
+    hist = [torch.ones(1, 16, 8), torch.ones(1, 16, 8)]
+    d8 = ctrl.decide(8, lat, hist, score=0.0005)
+    d9 = ctrl.decide(9, lat, hist, score=0.0005)
+    d10 = ctrl.decide(10, lat, hist, score=0.0005)
+    assert (d8.action, d9.action, d10.action) == ("reuse", "reuse", "sparse")
+    assert d10.reason == "max_consecutive_reuse"
+    m_cal = ctrl.metadata()
+    assert m_cal["budget_scale"] == 0.5
+    assert m_cal["max_consecutive_reuse"] == 2
+
+
+def test_h9_registration_summary_and_clip_parsing(tmp_path):
+    from PIL import Image
+    import gpu_pool
+    import h9_paper_closure as h9
+    import run_track_h
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import summarize_h20_run as summ
+    import score_table1_clip_h20 as clip_t1
+
+    assert "H9" in run_track_h.STAGES
+    assert "H9" not in run_track_h.DEFAULT_STAGES
+    pool_jobs = gpu_pool.workloads({"H9": run_track_h.STAGES["H9"]}, False)
+    assert [j["shard_key"] for j in pool_jobs] == [
+        "ext-heldout-1024",
+        "qwen-budget-1024",
+        "longcat-budget-1024",
+        "flux-pareto-1024",
+        "flux-pareto-768",
+    ]
+    assert set(h9.H9_SHARDS) == {j["shard_key"] for j in pool_jobs}
+
+    def _save_solid(p: Path, color: tuple[int, int, int]) -> None:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (16, 16), color).save(p)
+
+    ref_run = tmp_path / "ref_run"
+    for st, res, arm, col in (
+        ("H1", 1024, "dense", (10, 20, 30)),
+        ("H1", 1024, "online_kb", (12, 20, 30)),
+        ("H2", 768, "dense", (40, 50, 60)),
+        ("H2", 768, "online_pad64", (42, 50, 60)),
+        ("H2", 1024, "dense", (70, 80, 90)),
+        ("H2", 1024, "online_pad64", (72, 80, 90)),
+        ("H3", 1024, "dense", (100, 110, 120)),
+        ("H3", 1024, "online_kb", (102, 110, 120)),
+    ):
+        png_rel = f"r{res}/{arm}/color_alter_001.png"
+        _save_solid(ref_run / st / png_rel, col)
+        row = {
+            "case_tag": "color_alter_001",
+            "source_id": "src_001",
+            "instruction": "make the car blue",
+            "resolution": res,
+            "split": "online_heldout",
+            "ratio": 0.2,
+            "repetition": 0,
+            "arm": arm,
+            "png": png_rel,
+            "request_wall_ms": 20000.0,
+            "dense_step_ms": 1000.0,
+            "sparse_step_ms": 300.0,
+            "full_steps": 9 if arm != "dense" else 28,
+            "sparse_steps": 8 if arm != "dense" else 0,
+            "reuse_steps": 11 if arm != "dense" else 0,
+        }
+        req_file = ref_run / st / "requests.json"
+        existing = json.loads(req_file.read_text()) if req_file.is_file() else []
+        existing.append(row)
+        req_file.parent.mkdir(parents=True, exist_ok=True)
+        req_file.write_text(json.dumps(existing))
+
+    h9_run = tmp_path / "h9_run"
+    h9_specs = [
+        ("longcat-budget-1024", 1024, "online_kb_b010", (101, 110, 120)),
+        ("longcat-budget-1024", 1024, "online_kb_b010_m2", (100, 111, 120)),
+        ("qwen-budget-1024", 1024, "online_kb_b010_masked", (11, 20, 30)),
+        ("ext-heldout-1024", 1024, "regione_c004", (71, 80, 90)),
+        ("flux-pareto-1024", 1024, "online_pad64_b010", (73, 80, 90)),
+        ("flux-pareto-768", 768, "online_pad64_b005", (41, 50, 60)),
+    ]
+    all_h9_rows = []
+    for shard_k, res, arm, col in h9_specs:
+        rel_in_shard = f"{res}/{arm}/color_alter_001.png"
+        _save_solid(h9_run / "H9" / "shards" / shard_k / rel_in_shard, col)
+        row = {
+            "case_tag": "color_alter_001",
+            "source_id": "src_001",
+            "instruction": "make the car blue",
+            "resolution": res,
+            "split": "online_heldout",
+            "ratio": 0.04 if arm == "regione_c004" else 0.2,
+            "repetition": 0,
+            "arm": arm,
+            "png": f"shards/{shard_k}/{rel_in_shard}",
+            "request_wall_ms": 18000.0,
+            "dense_step_ms": 1000.0,
+            "sparse_step_ms": 280.0,
+            "full_steps": 9,
+            "sparse_steps": 12,
+            "reuse_steps": 7,
+        }
+        sreq = h9_run / "H9" / "shards" / shard_k / "requests.json"
+        slist = json.loads(sreq.read_text()) if sreq.is_file() else []
+        slist.append({**row, "png": rel_in_shard})
+        sreq.parent.mkdir(parents=True, exist_ok=True)
+        sreq.write_text(json.dumps(slist))
+        all_h9_rows.append(row)
+    (h9_run / "H9" / "requests.json").write_text(json.dumps(all_h9_rows))
+
+    md, payload = summ.summarize_run(h9_run, ref_run=ref_run, enable_psnr=True)
+    assert "## 9. H9 Budget Calibration & 1024px Controlled Comparison" in md
+    assert "### 9.1 LongCat 1024px Budget Calibration" in md
+    assert "### 9.2 Qwen 1024px Masked Budget Calibration" in md
+    assert "### 9.3 FLUX 1024px & 768px External Baselines & Pareto" in md
+    assert "### 9.4 Per-Task-Type Stratified Breakdown" in md
+    assert "online_kb_b010" in {r["arm"] for r in payload["H9"]["H9_longcat_budget"]}
+    assert "online_kb_b010_masked" in {r["arm"] for r in payload["H9"]["H9_qwen_budget"]}
+    assert "regione_c004" in {r["arm"] for r in payload["H9"]["H9_flux_baselines_pareto"]}
+
+    parsed = clip_t1._parse_schema_d_track_h(
+        h9_run,
+        ref_run_dir=ref_run,
+        assets_dir=tmp_path / "no_assets",
+        gedit_dataset=None,
+    )
+    by_id = {c.config_id: c for c in parsed}
+    assert by_id["H9|r1024|online_heldout|k20|online_kb_b010"].model == "LongCat-Image-Edit"
+    assert by_id["H9|r1024|online_heldout|k20|online_kb_b010_masked"].model == "Qwen-Image-Edit"
+    assert by_id["H9|r1024|online_heldout|k20|online_pad64_b010"].model == "FLUX.1 Kontext Dev"
+    assert by_id["H9|r1024|online_heldout|k04|regione_c004"].model == "FLUX.1 Kontext Dev"
+    lc_rows = by_id["H9|r1024|online_heldout|k20|online_kb_b010"].load_rows()
+    assert lc_rows[0].dense_path == (ref_run / "H3/r1024/dense/color_alter_001.png").resolve()
+
+
+def test_score_viescore_h20_protocol_discovery_cache_and_sharding(tmp_path, monkeypatch):
+    import math
+    from PIL import Image
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_viescore_h20 as vie
+
+    # 1. Exact official prompt, dimension calculation, math, and strict parser (no random guesses)
+    sc_p = vie.build_sc_prompt("Make the sky sunset orange")
+    assert "Editing instruction: Make the sky sunset orange" in sc_p
+    assert "output score = [score1, score2]" in sc_p
+    assert "output score = [naturalness, artifacts]" in vie.build_pq_prompt()
+    assert vie.calculate_dimensions(512 * 512, 1.0) == (512, 512, 512 * 512)
+    assert vie.compute_viescore_metrics([8, 6], [9, 7]) == (6.0, 7.0, math.sqrt(42.0))
+
+    assert vie.parse_viescore_output('||V^=^V||\n{"score": [9, 7], "reasoning": "ok"}\n||V^=^V||')["score"] == [9.0, 7.0]
+    assert vie.parse_viescore_output('Sure:\n```json\n{"score": [8, 10], "reasoning": "good"}\n```')["score"] == [8.0, 10.0]
+    assert vie.parse_viescore_output("[7, 8]")["score"] == [7.0, 8.0]
+    assert vie.parse_viescore_output("This response has no score at all.") is None
+    assert vie.parse_viescore_output('{"score": [12, 5]}') is None  # out of [0, 10]
+
+    # 2. Offline Diffusers LongCat-Image-Edit/{text_encoder,tokenizer} VLM discovery
+    lc_dir = tmp_path / "LongCat-Image-Edit"
+    (lc_dir / "text_encoder").mkdir(parents=True)
+    (lc_dir / "tokenizer").mkdir(parents=True)
+    (lc_dir / "text_encoder" / "config.json").write_text(
+        json.dumps({"model_type": "qwen2_5_vl", "architectures": ["Qwen2_5_VLForConditionalGeneration"], "hidden_size": 3584})
+    )
+    (lc_dir / "text_encoder" / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"lm_head.weight": "model-00005.safetensors"}})
+    )
+    (lc_dir / "tokenizer" / "preprocessor_config.json").write_text("{}")
+    (lc_dir / "tokenizer" / "tokenizer_config.json").write_text("{}")
+    spec, searched = vie.discover_vlm_model(lc_dir)
+    assert spec is not None and spec["ready"] is True
+    assert spec["model_dir"] == str((lc_dir / "text_encoder").resolve())
+    assert spec["processor_dir"] == str((lc_dir / "tokenizer").resolve())
+    assert spec["lm_head_present"] is True
+
+    # 3. End-to-end 2-shard run + CPU aggregate-only merge with paired Dense bootstrap CI
+    assets_dir = tmp_path / "assets"
+    in_dir = assets_dir / "flux" / "inputs"
+    in_dir.mkdir(parents=True)
+    bundle_cases = []
+    run_dir = tmp_path / "th_run"
+    rows = []
+    for idx, cat in enumerate(("color_alter", "style_change")):
+        tag = f"{cat}_00{idx}"
+        in_p = in_dir / f"src_{idx}.png"
+        Image.new("RGB", (32, 32), (20 * (idx + 1), 30, 40)).save(in_p)
+        bundle_cases.append({"case_tag": tag, "input_filename": in_p.name, "instruction": f"edit {cat}"})
+        for arm, col in (("dense", (100 + idx * 10, 50, 50)), ("online_pad64", (200 + idx * 10, 50, 50))):
+            out_p = run_dir / "H2" / "r768" / arm / f"{tag}.png"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (32, 32), col).save(out_p)
+            rows.append({
+                "case_tag": tag,
+                "source_id": f"src_{idx}",
+                "instruction": f"edit {cat}",
+                "resolution": 768,
+                "split": "online_heldout",
+                "ratio": 0.2,
+                "repetition": 0,
+                "arm": arm,
+                "png": f"r768/{arm}/{tag}.png",
+            })
+    (assets_dir / "flux" / "bundle.json").write_text(json.dumps({"cases": {"test": bundle_cases}}))
+    (run_dir / "H2" / "requests.json").write_text(json.dumps(rows))
+
+    class _FakeVLMScorer:
+        def __init__(self, v_spec, **_kw):
+            self.vlm_spec = v_spec
+            self.identity = {"backend": "fake", "dtype": "bfloat16"}
+            self.calls = 0
+
+        def score_pair(self, src_im, ed_im, instruction):
+            self.calls += 1
+            r = ed_im.convert("RGB").getpixel((0, 0))[0]
+            sc = [9.0, 9.0] if r >= 180 else [8.0, 8.0]
+            pq = [9.0, 9.0] if r >= 180 else [8.0, 8.0]
+            return {
+                "sc_scores": sc, "pq_scores": pq,
+                "sc": min(sc), "pq": min(pq), "o": math.sqrt(min(sc) * min(pq)),
+                "sc_raw": json.dumps({"score": sc}), "pq_raw": json.dumps({"score": pq}),
+                "parse_error": False,
+            }
+
+    monkeypatch.setattr(vie, "OfflineQwen25VLScorer", _FakeVLMScorer)
+    c0 = tmp_path / "shard0.jsonl"
+    c1 = tmp_path / "shard1.jsonl"
+    for s_idx, c_path in ((0, c0), (1, c1)):
+        rc = vie.main([
+            "--vlm-model", str(lc_dir),
+            "--track-h-run", str(run_dir),
+            "--assets-dir", str(assets_dir),
+            "--gedit-dataset", str(tmp_path / "no_gedit"),
+            "--kontext-dataset", str(tmp_path / "no_kontext"),
+            "--shard-index", str(s_idx),
+            "--num-shards", "2",
+            "--cache-file", str(c_path),
+            "--output-dir", str(tmp_path / f"out_s{s_idx}"),
+            "--quiet",
+        ])
+        assert rc == 0
+
+    agg_out = tmp_path / "agg_out"
+    rc_agg = vie.main([
+        "--track-h-run", str(run_dir),
+        "--assets-dir", str(assets_dir),
+        "--gedit-dataset", str(tmp_path / "no_gedit"),
+        "--kontext-dataset", str(tmp_path / "no_kontext"),
+        "--aggregate-only",
+        "--merge-cache", str(c0),
+        "--merge-cache", str(c1),
+        "--per-task",
+        "--write-rows",
+        "--output-dir", str(agg_out),
+        "--quiet",
+    ])
+    assert rc_agg == 0
+    agg_json = json.loads((agg_out / "viescore_summary.json").read_text())
+    by_arm = {g["config_id"]: g for g in agg_json["groups"]}
+    dense_g = by_arm["H2|r768|online_heldout|k20|dense"]
+    sparse_g = by_arm["H2|r768|online_heldout|k20|online_pad64"]
+    assert (dense_g["n_scored"], dense_g["parse_errors"], dense_g["missing_cache"], dense_g["o"]["mean"]) == (2, 0, 0, 8.0)
+    assert (sparse_g["n_scored"], sparse_g["parse_errors"], sparse_g["missing_cache"], sparse_g["o"]["mean"]) == (2, 0, 0, 9.0)
+    assert abs(sparse_g["delta_o_vs_dense"]["mean"] - 1.0) < 1e-9
+    assert sorted(sparse_g["per_task"].keys()) == ["color_alter", "style_change"]
+    assert (agg_out / "viescore_rows.csv").is_file()
+
+    # Partial cache (only shard 0) must surface missing_cache without misclassifying as parse_errors
+    part_out = tmp_path / "part_out"
+    assert vie.main([
+        "--track-h-run", str(run_dir),
+        "--assets-dir", str(assets_dir),
+        "--gedit-dataset", str(tmp_path / "no_gedit"),
+        "--kontext-dataset", str(tmp_path / "no_kontext"),
+        "--aggregate-only",
+        "--merge-cache", str(c0),
+        "--output-dir", str(part_out),
+        "--quiet",
+    ]) == 0
+    part_json = json.loads((part_out / "viescore_summary.json").read_text())
+    assert sum(g["parse_errors"] for g in part_json["groups"]) == 0
+    assert sum(g["missing_cache"] for g in part_json["groups"]) == 2
+
+
+
 

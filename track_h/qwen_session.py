@@ -15,11 +15,24 @@ def _check_session_branch(arena, name, length, mask):
 
 
 class H20QwenDenoiser(QwenSparseDenoiser):
-    def __init__(self, pipeline, config, *, variant, forced=None, session=None, compact_attention="varlen"):
+    def __init__(
+        self,
+        pipeline,
+        config,
+        *,
+        variant,
+        forced=None,
+        session=None,
+        compact_attention="varlen",
+        online_budget_scale: float = 1.0,
+        online_max_consecutive_reuse: int | None = None,
+    ):
         graph = variant == "graph"
         super().__init__(pipeline, config, mode="ready", freeze_text=True,
                          joint_cfg=variant != "serial", graph=variant != "serial", online=True,
-                         compact_attention=compact_attention)
+                         compact_attention=compact_attention,
+                         online_budget_scale=online_budget_scale,
+                         online_max_consecutive_reuse=online_max_consecutive_reuse)
         self.graph = graph
         self.eager_joint = variant == "eager"
         self.forced = forced

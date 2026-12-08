@@ -73,6 +73,14 @@ STAGES = {
                {"key": "diag-flux-1024", "model": "flux", "resolution": 1024},
                {"key": "diag-longcat-1024", "model": "longcat", "resolution": 1024},
            ]},
+    "H9": {"models": ["qwen", "flux", "longcat"], "resolutions": [768, 1024],
+           "shards": [
+               {"key": "longcat-budget-1024", "model": "longcat", "resolution": 1024},
+               {"key": "qwen-budget-1024", "model": "qwen", "resolution": 1024},
+               {"key": "ext-heldout-1024", "model": "flux", "resolution": 1024},
+               {"key": "flux-pareto-768", "model": "flux", "resolution": 768},
+               {"key": "flux-pareto-1024", "model": "flux", "resolution": 1024},
+           ]},
 }
 DEFAULT_MODELS = {
     "qwen": "/data7/homie/models/Qwen-Image-Edit",
@@ -274,12 +282,12 @@ def run(args, stages, plan, assets):
                 with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
-                    if stage in ("H6", "H8"):
+                    if stage in ("H6", "H8", "H9"):
                         cmd.extend((
                             "--qwen-model", str(Path(plan["model_paths"]["qwen"]).resolve()),
                             "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),
                         ))
-                        if stage == "H8":
+                        if stage in ("H8", "H9"):
                             cmd.extend(("--longcat-model", str(Path(plan["model_paths"]["longcat"]).resolve())))
                     elif stage != "H4":
                         model = plan["stages"][stage]["model"]

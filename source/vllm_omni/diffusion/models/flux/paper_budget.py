@@ -38,7 +38,22 @@ class BudgetDecision:
 class TensorBudgetController:
     """Choose one action from each pre-update latent and two used velocities."""
 
-    def __init__(self, sigmas):
+    def __init__(self, sigmas, *, profile_budgets=None, budget_scale=1.0, max_consecutive_reuse=None):
+        scale = float(budget_scale)
+        if isinstance(budget_scale, bool) or not math.isfinite(scale) or scale < 0.0:
+            raise ValueError("budget_scale must be finite and nonnegative")
+        if max_consecutive_reuse is not None and (
+            isinstance(max_consecutive_reuse, bool)
+            or not isinstance(max_consecutive_reuse, int)
+            or max_consecutive_reuse < 0
+        ):
+            raise ValueError("max_consecutive_reuse must be None or a nonnegative integer")
+        base = dict(PROFILE_BUDGETS if profile_budgets is None else profile_budgets)
+        if not base or any(
+            isinstance(v, bool) or not math.isfinite(float(v)) or float(v) < 0.0
+            for v in base.values()
+        ):
+            raise ValueError("profile_budgets values must be finite and nonnegative")
         self.sigmas = tuple(float(value) for value in sigmas)
         if len(self.sigmas) != 29 or any(not math.isfinite(value) for value in self.sigmas):
             raise ValueError("29 finite normalized native sigmas required")
@@ -49,6 +64,11 @@ class TensorBudgetController:
         self.ratios = (1.0,) + tuple(1 + self.sigmas[i] - self.sigmas[i - 1] for i in range(1, 28))
         if any(not 0 < ratio <= 1 for ratio in self.ratios):
             raise ValueError("paper scaling factor outside (0,1]")
+        self._profile_budgets = {str(k): float(v) * scale for k, v in base.items()}
+        self.budget_scale = scale
+        self.max_consecutive_reuse = max_consecutive_reuse
+        self.consecutive_reuse = 0
+        self._custom_budgets = (profile_budgets is not None) or (scale != 1.0)
         self.initial_budget = self.balance = 0.0
         self.next_step = 0
         self.steps: list[BudgetDecision] = []
@@ -56,10 +76,10 @@ class TensorBudgetController:
         self.hit_steps = 0
 
     def bind_profile(self, profile: str, *, warmup: int = 8) -> None:
-        if warmup not in (4, 6, 8) or self.next_step != warmup or self.profile is not None or profile not in PROFILE_BUDGETS:
+        if warmup not in (4, 6, 8) or self.next_step != warmup or self.profile is not None or profile not in self._profile_budgets:
             raise ValueError(f"single routed profile binding requires completed actual W{warmup}")
         self.profile = profile
-        self.initial_budget = self.balance = PROFILE_BUDGETS[profile]
+        self.initial_budget = self.balance = self._profile_budgets[profile]
 
     def score(self, step, latent, history) -> float:
         if self.steps[-1].action == "reuse":
@@ -91,12 +111,18 @@ class TensorBudgetController:
         if dense:
             action, score = "dense", 0.0
             reason = "warmup" if self.profile is None else "refresh23" if step == 23 else "refresh"
+            self.consecutive_reuse = 0
         else:
             score = self.score(step, latent, history) if score is None else score
-            if score <= before:
+            if self.max_consecutive_reuse is not None and self.consecutive_reuse >= self.max_consecutive_reuse:
+                action, reason = "sparse", "max_consecutive_reuse"
+                self.consecutive_reuse = 0
+            elif score <= before:
                 action, reason = "reuse", "budget_accept"
+                self.consecutive_reuse += 1
             else:
                 action, reason = "sparse", "budget_exhausted"
+                self.consecutive_reuse = 0
         after = before - score if action == "reuse" else self.initial_budget
         result = BudgetDecision(step, action, score, before, after, self.ratios[step] if action == "reuse" else None, reason)
         self.balance = after
@@ -122,5 +148,8 @@ class TensorBudgetController:
             "steps": [asdict(row) for row in self.steps],
             "action_counts": {action: sum(row.action == action for row in self.steps) for action in ("dense", "sparse", "reuse")},
         }
+        if self._custom_budgets or self.max_consecutive_reuse is not None:
+            body["budget_scale"] = self.budget_scale
+            body["max_consecutive_reuse"] = self.max_consecutive_reuse
         body["sha256"] = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         return body

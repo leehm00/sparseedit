@@ -64,7 +64,8 @@ class LongCatSparseDenoiser:
     """One request-scoped native pipeline transformer/scheduler interception."""
 
     def __init__(self, pipeline, config: LongCatSparseEditConfig, *, mode: str = "direct",
-                 graph: bool = False, graph_fallback: bool = False, online: bool = False) -> None:
+                 graph: bool = False, graph_fallback: bool = False, online: bool = False,
+                 online_budget_scale: float = 1.0, online_max_consecutive_reuse: int | None = None) -> None:
         if mode not in ("direct", "inplace", "ready"):
             raise ValueError("unsupported LongCat execution mode")
         self.pipeline = pipeline
@@ -73,6 +74,8 @@ class LongCatSparseDenoiser:
         self.graph = graph
         self.graph_fallback = graph_fallback
         self.online = online
+        self.online_budget_scale = float(online_budget_scale)
+        self.online_max_consecutive_reuse = online_max_consecutive_reuse
         self.online_policy = None
         self.reuse_decision = None
         self.history = SparseEditVelocityHistory(config)
@@ -212,7 +215,11 @@ class LongCatSparseDenoiser:
                 from track_h_qwen.frozen.qwen_image.sparseedit_native_scheduler import QwenOnlinePolicy
 
                 sigmas = self.pipeline.scheduler.sigmas.detach().to("cpu", torch.float32).tolist()
-                self.online_policy = QwenOnlinePolicy(sigmas)
+                self.online_policy = QwenOnlinePolicy(
+                    sigmas,
+                    budget_scale=self.online_budget_scale,
+                    max_consecutive_reuse=self.online_max_consecutive_reuse,
+                )
                 self._flow_times = sigmas[:-1]
                 self._reference_latents = kwargs["hidden_states"][:, self.generated_tokens:]
             self._warmup_flow_time = self._flow_times[self.config.warmup_steps]

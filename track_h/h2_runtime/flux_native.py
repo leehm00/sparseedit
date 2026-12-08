@@ -184,6 +184,7 @@ def verify_gpu(uuid, *, worker_active=False, allow_self=False):
 @contextmanager
 def native_worker(
     model_path, *, gpu_uuid, dense_graph=False, paper_budget=False, paper_joint=False,
+    paper_budget_scale=None, paper_max_consecutive_reuse=None,
     profile=False, route=False, session="off", cache_backend=None, cache_config=None, source_root=None,
     encoder_residency="resident", stage_memory=False, attention_backend=None,
     profile_step=None, profile_dir=None,
@@ -201,6 +202,12 @@ def native_worker(
         "SPARSEEDIT_TRACK_A_DENSE_GRAPH": str(int(dense_graph)),
         "SPARSEEDIT_TRACK_A_PAPER_BUDGET": str(int(paper_budget)),
         "SPARSEEDIT_TRACK_A_PAPER_JOINT_CFG": str(int(paper_joint)),
+        "SPARSEEDIT_TRACK_A_PAPER_BUDGET_SCALE": (
+            "" if paper_budget_scale is None else str(float(paper_budget_scale))
+        ),
+        "SPARSEEDIT_TRACK_A_PAPER_MAX_CONSECUTIVE_REUSE": (
+            "" if paper_max_consecutive_reuse is None else str(int(paper_max_consecutive_reuse))
+        ),
         "SPARSEEDIT_TRACK_A_ROUTE": str(int(route)),
         "SPARSEEDIT_TRACK_A_SESSION": session,
         "SPARSEEDIT_TRACK_A_DEVICE_LEDGER": str(int(profile)),

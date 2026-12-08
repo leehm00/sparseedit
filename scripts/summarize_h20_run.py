@@ -1307,10 +1307,146 @@ def _summarize_h8(
     return out_data, "\n".join(lines) + "\n"
 
 
-def summarize_run(run_dir: Path, *, ref_run: Path | None = None, enable_psnr: bool = True) -> tuple[str, dict]:
+def _summarize_h9(
+    run_dir: Path,
+    ref_h1_rows: list[dict],
+    ref_h2_rows: list[dict],
+    ref_h3_rows: list[dict],
+    ref_h8_rows: list[dict],
+    *,
+    enable_psnr: bool,
+) -> tuple[dict, str]:
+    h9_dir = run_dir / "H9"
+    if not h9_dir.is_dir():
+        return {}, ""
+
+    rows = _load_stage_rows(run_dir, "H9")
+    if not rows:
+        return {}, "## 9. H9 Budget Calibration & 1024px Controlled Comparison\n\n(no H9 data found)\n"
+
+    h1_dense_ex, h1_dense_fb = _build_dense_lookups(ref_h1_rows, ref_arms=("dense",))
+    h2_dense_ex, h2_dense_fb = _build_dense_lookups(ref_h2_rows, ref_arms=("dense",))
+    h3_dense_ex, h3_dense_fb = _build_dense_lookups(ref_h3_rows, ref_arms=("dense",))
+
+    lines = ["## 9. H9 Budget Calibration & 1024px Controlled Comparison", ""]
+    out_data: dict[str, Any] = {}
+    strat_entries: list[tuple[str, list[dict], dict, dict]] = []
+
+    def _model_tag(row: dict) -> str:
+        arm = str(row.get("arm") or "").lower()
+        png = str(row.get("png") or "").lower()
+        if "longcat" in png or (arm.startswith("online_kb_b") and not arm.endswith("_masked") and "qwen" not in png):
+            return "longcat"
+        if "qwen" in png or arm.endswith("_masked"):
+            return "qwen"
+        return "flux"
+
+    def _dedup_rows(items: list[dict]) -> list[dict]:
+        seen: set[tuple] = set()
+        out_rows: list[dict] = []
+        for r in items:
+            key = (
+                int(r.get("resolution", 0)),
+                str(r.get("split", "")),
+                round(100 * float(r.get("ratio", 0.0))),
+                str(r.get("arm", "")),
+                int(r.get("repetition", 0)),
+                str(r.get("source_id", "")),
+                str(r.get("case_tag", "")),
+                str(r.get("png", "")),
+            )
+            if key not in seen:
+                seen.add(key)
+                out_rows.append(r)
+        return out_rows
+
+    # 9.1 LongCat 1024px Budget Calibration
+    lc_h9 = [r for r in rows if _model_tag(r) == "longcat"]
+    if lc_h9:
+        lc_ref = [
+            r for r in ref_h3_rows
+            if int(r.get("resolution", 0)) == 1024
+            and str(r.get("split")) in {str(x.get("split")) for x in lc_h9}
+            and str(r.get("arm")) in ("dense", "online_kb")
+        ]
+        combined_lc = _dedup_rows(lc_h9 + lc_ref)
+        lc_sum = _summarize_request_groups(combined_lc, ref_lookup_exact=h3_dense_ex, ref_lookup_fallback=h3_dense_fb, enable_psnr=enable_psnr)
+        lines.append("### 9.1 LongCat 1024px Budget Calibration\n")
+        lines.append(_render_request_table(combined_lc, lc_sum, ref_label="dense"))
+        out_data["H9_longcat_budget"] = lc_sum
+        lc_held = [r for r in combined_lc if str(r.get("split")) == "online_heldout" and r.get("arm") != "dense"]
+        if lc_held:
+            strat_entries.append(("H9_LongCat_1024", lc_held, h3_dense_ex, h3_dense_fb))
+
+    # 9.2 Qwen 1024px Masked Budget Calibration
+    qw_h9 = [r for r in rows if _model_tag(r) == "qwen"]
+    if qw_h9:
+        qw_splits = {str(x.get("split")) for x in qw_h9}
+        qw_ref = [
+            r for r in (ref_h8_rows + ref_h1_rows)
+            if int(r.get("resolution", 0)) == 1024
+            and str(r.get("split")) in qw_splits
+            and str(r.get("arm")) in ("dense", "online_kb_masked", "online_kb")
+        ]
+        combined_qw = _dedup_rows(qw_h9 + qw_ref)
+        qw_sum = _summarize_request_groups(combined_qw, ref_lookup_exact=h1_dense_ex, ref_lookup_fallback=h1_dense_fb, enable_psnr=enable_psnr)
+        lines.append("### 9.2 Qwen 1024px Masked Budget Calibration\n")
+        lines.append(_render_request_table(combined_qw, qw_sum, ref_label="dense"))
+        out_data["H9_qwen_budget"] = qw_sum
+        qw_held = [r for r in combined_qw if str(r.get("split")) == "online_heldout" and r.get("arm") != "dense"]
+        if qw_held:
+            strat_entries.append(("H9_Qwen_1024", qw_held, h1_dense_ex, h1_dense_fb))
+
+    # 9.3 FLUX 1024px & 768px External Baselines & Pareto
+    fl_h9 = [r for r in rows if _model_tag(r) == "flux"]
+    if fl_h9:
+        fl_res = {int(r.get("resolution", 0)) for r in fl_h9}
+        fl_splits = {str(r.get("split")) for r in fl_h9}
+        fl_ref = [
+            r for r in ref_h2_rows
+            if int(r.get("resolution", 0)) in fl_res
+            and str(r.get("split")) in fl_splits
+            and str(r.get("arm")) in ("dense", "online_pad64", "online_pack")
+        ]
+        combined_fl = _dedup_rows(fl_h9 + fl_ref)
+        fl_sum = _summarize_request_groups(combined_fl, ref_lookup_exact=h2_dense_ex, ref_lookup_fallback=h2_dense_fb, enable_psnr=enable_psnr)
+        lines.append("### 9.3 FLUX 1024px & 768px External Baselines & Pareto\n")
+        lines.append(_render_request_table(combined_fl, fl_sum, ref_label="dense"))
+        out_data["H9_flux_baselines_pareto"] = fl_sum
+        for side_s, tag in ((1024, "H9_FLUX_1024"), (768, "H9_FLUX_768")):
+            side_held = [
+                r for r in combined_fl
+                if int(r.get("resolution", 0)) == side_s
+                and str(r.get("split")) == "online_heldout"
+                and r.get("arm") != "dense"
+            ]
+            if side_held:
+                strat_entries.append((tag, side_held, h2_dense_ex, h2_dense_fb))
+
+    # 9.4 Per-Task-Type Stratified Breakdown
+    if strat_entries:
+        strat_data, strat_md = _summarize_task_stratification(strat_entries, enable_psnr=enable_psnr)
+        lines.append("### 9.4 Per-Task-Type Stratified Breakdown (GEdit-Bench 11 Categories)\n" + strat_md)
+        out_data["H9_task_stratification"] = strat_data
+
+    return out_data, "\n".join(lines) + "\n"
+
+
+def summarize_run(
+    run_dir: Path,
+    *,
+    ref_run: Path | None = None,
+    extra_ref_runs: list[Path] | tuple[Path, ...] | None = None,
+    enable_psnr: bool = True,
+) -> tuple[str, dict]:
     """Build complete Markdown + structured summary dict for a Track H v5 run directory."""
     run_dir = run_dir.resolve()
-    ref_root = ref_run.resolve() if ref_run is not None else None
+    ref_roots: list[Path] = []
+    for p in ([ref_run] if ref_run is not None else []) + list(extra_ref_runs or ()):
+        rp = p.resolve()
+        if rp not in ref_roots:
+            ref_roots.append(rp)
+    ref_root = ref_roots[0] if ref_roots else None
     overview_data, overview_md = _summarize_overview(run_dir)
 
     main_sections = []
@@ -1338,14 +1474,29 @@ def summarize_run(run_dir: Path, *, ref_run: Path | None = None, enable_psnr: bo
     h7_data, h7_md = _summarize_h7(run_dir, h2_rows_cache, enable_psnr=enable_psnr)
     h5_data, h5_md = _summarize_h5(run_dir)
 
-    ref_h1 = _load_stage_rows(ref_root, "H1") if ref_root is not None else []
-    ref_h2 = _load_stage_rows(ref_root, "H2") if ref_root is not None else []
-    ref_h3 = _load_stage_rows(ref_root, "H3") if ref_root is not None else []
+    ref_h1: list[dict] = []
+    ref_h2: list[dict] = []
+    ref_h3: list[dict] = []
+    ref_h8: list[dict] = []
+    for rr in ref_roots:
+        ref_h1.extend(_load_stage_rows(rr, "H1"))
+        ref_h2.extend(_load_stage_rows(rr, "H2"))
+        ref_h3.extend(_load_stage_rows(rr, "H3"))
+        ref_h8.extend(_load_stage_rows(rr, "H8"))
+    h8_rows_cache = _load_stage_rows(run_dir, "H8")
     h8_data, h8_md = _summarize_h8(
         run_dir,
         h1_rows_cache + ref_h1,
         h2_rows_cache + ref_h2,
         h3_rows_cache + ref_h3,
+        enable_psnr=enable_psnr,
+    )
+    h9_data, h9_md = _summarize_h9(
+        run_dir,
+        h1_rows_cache + ref_h1,
+        h2_rows_cache + ref_h2,
+        h3_rows_cache + ref_h3,
+        h8_rows_cache + ref_h8,
         enable_psnr=enable_psnr,
     )
 
@@ -1359,7 +1510,8 @@ def summarize_run(run_dir: Path, *, ref_run: Path | None = None, enable_psnr: bo
     main_strat_md = ""
     if main_strat_entries:
         main_strat_data, main_strat_table = _summarize_task_stratification(main_strat_entries, enable_psnr=enable_psnr)
-        main_strat_md = "## 9. Per-Task-Type Stratified Held-Out Summary (GEdit-Bench 11 Categories)\n\n" + main_strat_table
+        strat_sec_num = 10 if h9_md else 9
+        main_strat_md = f"## {strat_sec_num}. Per-Task-Type Stratified Held-Out Summary (GEdit-Bench 11 Categories)\n\n" + main_strat_table
 
     sections = [
         f"# SparseEdit Track H v5 Run Summary (`{run_dir.name}`)",
@@ -1374,6 +1526,8 @@ def summarize_run(run_dir: Path, *, ref_run: Path | None = None, enable_psnr: bo
     ]
     if h8_md:
         sections.append(h8_md)
+    if h9_md:
+        sections.append(h9_md)
     if main_strat_md:
         sections.append(main_strat_md)
 
@@ -1381,6 +1535,7 @@ def summarize_run(run_dir: Path, *, ref_run: Path | None = None, enable_psnr: bo
     payload = {
         "run_dir": str(run_dir),
         "ref_run": str(ref_root) if ref_root is not None else None,
+        "extra_ref_runs": [str(p) for p in ref_roots[1:]],
         "overview": overview_data,
         "main": main_data,
         "sessions": sess_data,
@@ -1389,6 +1544,7 @@ def summarize_run(run_dir: Path, *, ref_run: Path | None = None, enable_psnr: bo
         "H7": h7_data,
         "H5": h5_data,
         "H8": h8_data,
+        "H9": h9_data,
         "task_stratification": main_strat_data,
     }
     return md, payload
@@ -1410,6 +1566,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_dir", type=Path, help="Path to the completed or partial H20 run directory")
     parser.add_argument("--ref-run", type=Path, help="Optional reference formal H20 run directory (for H1/H2/H3 dense pairing)")
+    parser.add_argument("--extra-ref-run", type=Path, action="append", default=[], help="Additional reference H20 run directories (e.g. H8 run when summarizing H9)")
     parser.add_argument("--out", type=Path, help="Output Markdown path (default: <run_dir>/paper_summary.md)")
     parser.add_argument("--json-out", type=Path, help="Optional JSON summary output path")
     parser.add_argument("--no-write", action="store_true", help="Do not write paper_summary.md inside run_dir")
@@ -1417,7 +1574,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--quiet", action="store_true", help="Do not print Markdown summary to stdout")
     args = parser.parse_args(argv)
 
-    md, payload = summarize_run(args.run_dir, ref_run=args.ref_run, enable_psnr=not args.no_psnr)
+    md, payload = summarize_run(
+        args.run_dir,
+        ref_run=args.ref_run,
+        extra_ref_runs=args.extra_ref_run,
+        enable_psnr=not args.no_psnr,
+    )
     if not args.no_write:
         out_path = args.out or (args.run_dir / "paper_summary.md")
         out_path.parent.mkdir(parents=True, exist_ok=True)

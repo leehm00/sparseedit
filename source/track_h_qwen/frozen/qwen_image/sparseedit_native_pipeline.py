@@ -94,6 +94,8 @@ class QwenSparseDenoiser:
         joint_cfg: bool = False,
         online: bool = False,
         compact_attention: str = "varlen",
+        online_budget_scale: float = 1.0,
+        online_max_consecutive_reuse: int | None = None,
     ) -> None:
         if mode not in ("direct", "inplace", "ready"):
             raise ValueError("unsupported Qwen execution mode")
@@ -118,6 +120,8 @@ class QwenSparseDenoiser:
         self.joint_cfg = joint_cfg
         self.compact_attention = compact_attention
         self.online = online
+        self.online_budget_scale = float(online_budget_scale)
+        self.online_max_consecutive_reuse = online_max_consecutive_reuse
         self.online_policy = None
         self.reuse_decision = None
         self.arena = None
@@ -391,7 +395,11 @@ class QwenSparseDenoiser:
                     raise ValueError("Qwen online routing requires aligned image and reference grids")
                 scheduler = self.pipeline.scheduler
                 sigmas = scheduler.sigmas.detach().to("cpu", torch.float32).tolist()
-                self.online_policy = QwenOnlinePolicy(sigmas)
+                self.online_policy = QwenOnlinePolicy(
+                    sigmas,
+                    budget_scale=self.online_budget_scale,
+                    max_consecutive_reuse=self.online_max_consecutive_reuse,
+                )
                 self._flow_times = sigmas[:-1]
                 self._reference_latents = kwargs["hidden_states"][:, self.generated_tokens:]
                 grid_height, grid_width = self._grid_shape
