@@ -157,6 +157,7 @@ CURATED_TABLE1_PATTERNS: tuple[str, ...] = (
     "flux_gedit_sparseedit_replay",
     "flux/results/flux-kontext/gedit/*",
     "flux/results/flux-kontext/gedit/*/*",
+    "flux/results/flux-kontext/*/*/*",
     # FLUX · KontextBench
     "flux_kontext_kbench_broad_full",
     "flux_kontext_bench_broad",
@@ -186,6 +187,17 @@ CURATED_TABLE1_PATTERNS: tuple[str, ...] = (
     "kontext_warmup_*",
 )
 
+DEBUG_EXACT_NAMES = frozenset({
+    "smoke",
+    "dryrun",
+    "dry_run",
+    "dense_one_case",
+    "debug",
+    "test",
+    "tiny",
+    "preview",
+})
+
 DEBUG_SKIP_TOKENS = (
     "debug_",
     "_smoke",
@@ -195,7 +207,35 @@ DEBUG_SKIP_TOKENS = (
     "_tiny",
     "_preview",
     "_xxx",
+    "dense_one_case",
+    "_small",
 )
+
+SUPPORTED_METHOD_STRATEGIES: dict[str, tuple[str, ...]] = {
+    "teacache": ("baseline", "teacache"),
+    "cachedit": ("baseline", "cachedit"),
+    "toca": ("toca_dit", "toca"),
+    "regione": ("regione",),
+    "spotedit": ("spotedit_paper", "spotedit_source"),
+    "ras": ("ras_official", "ras_intended", "ras_high_std", "ras_low_std"),
+}
+
+SHALLOW_SKIP_DIRS = frozenset({
+    "runs",
+    "frontier",
+    "source_images",
+    "logs",
+    "shards",
+    "cal3",
+    "768",
+    "1024",
+    "1536",
+    "sparseedit-track-h",
+    "dense_pair_eval",
+    "metrics",
+    "offline_route_analysis",
+    "full_dataset_replay",
+})
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent
@@ -339,7 +379,7 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def _is_debug_name(name: str) -> bool:
     low = name.lower()
-    if any(tok in low for tok in DEBUG_SKIP_TOKENS):
+    if low in DEBUG_EXACT_NAMES or any(tok in low for tok in DEBUG_SKIP_TOKENS):
         return True
     if re.search(r"(?:^|_)limit\d+", low):
         return True
@@ -470,13 +510,35 @@ def discover_clip_model_dir(explicit: Path | None = None) -> tuple[dict[str, Any
     candidates.extend(static_dirs)
 
     for glob_base, pat in (
-        (Path("/data7/homie/models"), "*clip*patch32*"),
-        (Path("/data7/homie/models"), "*/*clip*patch32*"),
+        (Path("/data7/homie/models"), "*clip*"),
+        (Path("/data7/homie/models"), "*/*clip*"),
+        (Path.home() / "models", "*clip*"),
+        (Path.home() / "models", "*/*clip*"),
     ):
         if glob_base.is_dir():
             for match in sorted(glob_base.glob(pat)):
                 if match.is_dir():
                     candidates.append(match)
+
+    # Bounded depth-<=3 scan under ModelScope hubs for local offline CLIP mirrors
+    for ms_hub in (
+        Path.home() / ".cache/modelscope/hub",
+        Path("/data7/homie/.cache/modelscope/hub"),
+    ):
+        if not ms_hub.is_dir():
+            continue
+        queue: list[tuple[Path, int]] = [(ms_hub, 0)]
+        while queue:
+            cur, depth = queue.pop(0)
+            if depth > 0 and "clip" in cur.name.lower() and (cur / "config.json").is_file():
+                candidates.append(cur)
+                continue
+            if depth >= 3:
+                continue
+            for sub in sorted(cur.iterdir()):
+                if sub.is_dir() and not sub.name.startswith("."):
+                    if depth == 0 or "clip" in sub.name.lower() or "openai" in sub.name.lower():
+                        queue.append((sub, depth + 1))
 
     hf_roots = [
         Path.home() / ".cache/huggingface/hub",
@@ -1379,6 +1441,30 @@ def discover_run_directories(
                 for sub in sorted(child.iterdir()):
                     if sub.is_dir() and any(k in sub.name for k in ("qwen_", "longcat_")):
                         _add(sub)
+
+        # Bounded depth-<=5 walk under data_root/flux (never entering heavy per-case subtrees)
+        flux_root = data_root / "flux"
+        if flux_root.is_dir():
+            queue: list[tuple[Path, int]] = [(flux_root, 0)]
+            while queue:
+                cur, depth = queue.pop(0)
+                if not include_debug and _is_debug_name(cur.name):
+                    continue
+                if any(
+                    (cur / marker).is_file()
+                    for marker in ("sweep_manifest.json", "control/cases.jsonl", "dense_pair_eval/pair_metrics.csv")
+                ):
+                    _add(cur)
+                if depth >= 5:
+                    continue
+                for sub in sorted(cur.iterdir()):
+                    if not sub.is_dir():
+                        continue
+                    if sub.name in SHALLOW_SKIP_DIRS or sub.name.startswith("."):
+                        continue
+                    if not include_debug and _is_debug_name(sub.name):
+                        continue
+                    queue.append((sub, depth + 1))
     return discovered
 
 
@@ -1787,16 +1873,42 @@ def _group_strategy_rows_into_configs(
     manifests: list[Path],
     dense_map: dict[tuple[str, str], tuple[Path, str | None, float | None]] | None = None,
 ) -> list[CandidateConfig]:
+    rel_parent = ""
+    try:
+        rel_dir = csv_path.parent.relative_to(run_dir)
+        if str(rel_dir) != ".":
+            filtered_parts = [
+                p
+                for p in rel_dir.parts
+                if p not in ("baseline_cache_backend_accuracy", "summary", "cache_summary")
+            ]
+            rel_parent = "/".join(filtered_parts)
+    except ValueError:
+        rel_parent = ""
+
     grouped: dict[tuple[str, str], list[dict[str, str]]] = defaultdict(list)
     for r in rows:
-        raw_method = str(r.get("method") or "")
+        raw_method = str(r.get("method") or r.get("backend") or "")
         strategy = str(r.get("strategy_name") or r.get("strategy") or "")
-        cfg_id = str(r.get("config_id") or r.get("profile") or r.get("label") or "")
+        if not raw_method:
+            if "teacache_image_path" in r or "teacache" in csv_path.name.lower():
+                raw_method = "teacache"
+            elif "cachedit" in csv_path.name.lower():
+                raw_method = "cachedit"
+        cfg_id = str(r.get("config_id") or r.get("label") or r.get("case_id") or r.get("profile") or "")
         if not cfg_id:
             group = str(r.get("group_name") or "")
             ratio = str(r.get("ratio") or "")
-            cfg_id = f"{strategy}__{group}" if group else (f"{strategy}__r{ratio}" if ratio else strategy)
-        method = canonicalize_method(raw_method or strategy or cfg_id, cfg_id, strategy)
+            prefix = strategy or raw_method
+            cfg_id = f"{prefix}__{group}" if group else (f"{prefix}__r{ratio}" if ratio else prefix)
+            if rel_parent:
+                cfg_id = f"{rel_parent}/{cfg_id}" if cfg_id else rel_parent
+        method_hint = raw_method or strategy or cfg_id
+        if (not raw_method or raw_method.lower() == "baseline") and rel_parent:
+            parent_method = canonicalize_method(rel_parent)
+            if parent_method and parent_method != "Dense":
+                method_hint = rel_parent
+        method = canonicalize_method(method_hint, cfg_id, strategy)
         if not method:
             continue
         grouped[(method, cfg_id)].append(r)
@@ -1839,17 +1951,34 @@ def _group_strategy_rows_into_configs(
         c_secs = [
             v
             for v in (
-                safe_finite_float(r.get("e2e_time_sec") or r.get("method_e2e_time_sec") or r.get("time_sec") or r.get("candidate_seconds"))
+                safe_finite_float(
+                    r.get("e2e_time_sec")
+                    or r.get("method_e2e_time_sec")
+                    or r.get("backend_time_sec")
+                    or r.get("teacache_time_sec")
+                    or r.get("time_sec")
+                    or r.get("candidate_seconds")
+                )
                 for r in urows
             )
             if v is not None
         ]
         d_secs = []
         for r in urows:
-            ds = safe_finite_float(r.get("baseline_e2e_time_sec") or r.get("estimated_baseline_time_sec") or r.get("dense_seconds"))
+            ds = safe_finite_float(
+                r.get("baseline_e2e_time_sec")
+                or r.get("baseline_time_sec")
+                or r.get("estimated_baseline_time_sec")
+                or r.get("dense_seconds")
+            )
             if ds is None:
-                t = safe_finite_float(r.get("time_sec") or r.get("e2e_time_sec"))
-                sp = safe_finite_float(r.get("speedup_vs_baseline"))
+                t = safe_finite_float(
+                    r.get("time_sec")
+                    or r.get("e2e_time_sec")
+                    or r.get("backend_time_sec")
+                    or r.get("teacache_time_sec")
+                )
+                sp = safe_finite_float(r.get("speedup_vs_baseline") or r.get("e2e_speedup_vs_baseline"))
                 if t and sp:
                     ds = t * sp
             if ds is not None:
@@ -1894,7 +2023,13 @@ def _group_strategy_rows_into_configs(
                             lpips=safe_finite_float(r.get("lpips_vs_baseline") or r.get("lpips_vs_dense") or r.get("backend_lpips") or r.get("teacache_lpips") or r.get("lpips")),
                             psnr=safe_float(r.get("psnr_vs_baseline") or r.get("psnr_vs_dense") or r.get("backend_psnr") or r.get("teacache_psnr") or r.get("psnr")),
                             ssim=safe_finite_float(r.get("ssim_vs_baseline") or r.get("ssim_vs_dense") or r.get("backend_ssim") or r.get("teacache_ssim") or r.get("ssim")),
-                            candidate_s=safe_finite_float(r.get("e2e_time_sec") or r.get("method_e2e_time_sec") or r.get("time_sec")),
+                            candidate_s=safe_finite_float(
+                                r.get("e2e_time_sec")
+                                or r.get("method_e2e_time_sec")
+                                or r.get("backend_time_sec")
+                                or r.get("teacache_time_sec")
+                                or r.get("time_sec")
+                            ),
                         )
                     )
                 return res
@@ -1925,31 +2060,227 @@ def _group_strategy_rows_into_configs(
     return configs
 
 
+def _find_shallow_row_csvs(run_dir: Path, *, max_depth: int = 4) -> list[Path]:
+    """Find *_rows.csv up to depth max_depth without descending into per-case trees."""
+    skip_dirs = SHALLOW_SKIP_DIRS | {"no_model"}
+    found: list[Path] = []
+    queue: list[tuple[Path, int]] = [(run_dir, 0)]
+    while queue:
+        cur, depth = queue.pop(0)
+        for p in sorted(cur.glob("*_rows.csv")):
+            if not p.is_file() or p.name == "case_profile_rows.csv":
+                continue
+            if "baseline_cache_backends" in p.name and (cur / "baseline_cache_backends_rows.csv").is_file() and p.name != "baseline_cache_backends_rows.csv":
+                continue
+            found.append(p)
+        if depth >= max_depth:
+            continue
+        for sub in sorted(cur.iterdir()):
+            if sub.is_dir() and sub.name not in skip_dirs and not sub.name.startswith("."):
+                queue.append((sub, depth + 1))
+    return found
+
+
+def _find_frontier_case_image(base_dir: Path, category: str, tag: str, strategy: str) -> Path | None:
+    case_dirs = [base_dir / category / tag, base_dir / tag] if category else [base_dir / tag]
+    for cd in case_dirs:
+        if not cd.is_dir():
+            continue
+        for cand in (cd / strategy / f"{strategy}.png", cd / f"{strategy}.png"):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _collect_frontier_configs(
+    *,
+    schema: str,
+    run_dir: Path,
+    dense_cases_path: Path | None,
+    dense_roots: Sequence[Path],
+    search_parents: Sequence[Path],
+    model: str | None,
+    benchmark: str | None,
+    cfg_mode: str,
+    manifests: list[Path],
+    existing_keys: set[tuple[str, str]],
+) -> list[CandidateConfig]:
+    """Direct frontier/ fallback for sweeps whose summary/rows.csv was not exported."""
+    if dense_cases_path is None or not dense_cases_path.is_file():
+        return []
+    cases = _read_jsonl(dense_cases_path)
+    if not cases:
+        return []
+
+    sample_cases = cases[:3]
+    dense_base: Path | None = None
+    dense_strat: str = "baseline"
+    for dr in dense_roots:
+        if not dr.is_dir():
+            continue
+        for sub in (dr / "baseline", dr / "frontier/ratio_1p0", dr):
+            if not sub.is_dir():
+                continue
+            for ds in ("baseline", "dense"):
+                if any(
+                    _find_frontier_case_image(sub, str(c.get("category_slug") or c.get("task_type") or ""), str(c.get("case_tag") or c.get("key") or ""), ds)
+                    is not None
+                    for c in sample_cases
+                ):
+                    dense_base = sub
+                    dense_strat = ds
+                    break
+            if dense_base is not None:
+                break
+        if dense_base is not None:
+            break
+
+    expected_cases = BENCHMARK_EXPECTED_CASES.get(benchmark or "", None)
+    configs: list[CandidateConfig] = []
+
+    if dense_base is not None and ("Dense", "direct_dense") not in existing_keys and not any(k[0] == "Dense" for k in existing_keys):
+        def _load_dense_direct(db=dense_base, d_st=dense_strat, cs=cases) -> list[CandidateRow]:
+            rows: list[CandidateRow] = []
+            for c in cs:
+                cat = str(c.get("category_slug") or c.get("task_type") or "")
+                tag = str(c.get("case_tag") or c.get("key") or "")
+                dp = _find_frontier_case_image(db, cat, tag, d_st) or (db / cat / tag / d_st / f"{d_st}.png")
+                rows.append(
+                    CandidateRow(
+                        case_tag=tag,
+                        category=cat,
+                        output_path=dp,
+                        dense_path=dp,
+                        source_key=str(c.get("source_key") or c.get("key") or "") or None,
+                        instruction=str(c.get("instruction") or "") or None,
+                        input_path=Path(str(c["image_path"])) if c.get("image_path") and Path(str(c["image_path"])).is_file() else None,
+                    )
+                )
+            return rows
+
+        configs.append(
+            CandidateConfig(
+                schema=schema,
+                run_dir=run_dir,
+                model=model,
+                benchmark=benchmark,
+                method="Dense",
+                cfg_mode=cfg_mode,
+                config_id="direct_dense",
+                source_file=str(dense_base),
+                reported_cases=len(cases),
+                expected_cases=expected_cases,
+                manifests=manifests,
+                row_loader=_load_dense_direct,
+            )
+        )
+
+    for parent_root in search_parents:
+        if not parent_root.is_dir():
+            continue
+        for method_dir_name, strategies in SUPPORTED_METHOD_STRATEGIES.items():
+            method_root = parent_root / method_dir_name
+            if not method_root.is_dir():
+                continue
+            method_canonical = canonicalize_method(method_dir_name)
+            if not method_canonical:
+                continue
+            cfg_dirs = [p for p in sorted(method_root.iterdir()) if p.is_dir() and p.name not in ("summary", "logs", "no_model")]
+            if (method_root / "frontier").is_dir():
+                cfg_dirs.append(method_root)
+            frontier_dirs: list[Path] = []
+            for cd in cfg_dirs:
+                if (cd / "frontier").is_dir():
+                    frontier_dirs.append(cd / "frontier")
+                for subf in sorted(cd.glob("*/frontier")):
+                    if subf.is_dir() and subf.parent.name not in ("logs", "no_model", "summary"):
+                        frontier_dirs.append(subf)
+            group_dirs: list[Path] = []
+            for fdir in frontier_dirs:
+                rdirs = [rp for rp in sorted(fdir.glob("ratio_*")) if rp.is_dir()]
+                group_dirs.extend(rdirs or [fdir])
+
+            for gdir in group_dirs:
+                rel_prefix = gdir.relative_to(parent_root).as_posix()
+                for strat in strategies:
+                    has_any = any(
+                        _find_frontier_case_image(gdir, str(c.get("category_slug") or c.get("task_type") or ""), str(c.get("case_tag") or c.get("key") or ""), strat)
+                        is not None
+                        for c in sample_cases
+                    )
+                    if not has_any:
+                        continue
+                    cfg_id = f"{rel_prefix}/{strat}"
+                    if (method_canonical, cfg_id) in existing_keys:
+                        continue
+                    existing_keys.add((method_canonical, cfg_id))
+
+                    def _make_direct_loader(gd=gdir, st=strat, db=dense_base, d_st=dense_strat, cs=cases) -> Callable[[], list[CandidateRow]]:
+                        def _load() -> list[CandidateRow]:
+                            rows: list[CandidateRow] = []
+                            for c in cs:
+                                cat = str(c.get("category_slug") or c.get("task_type") or "")
+                                tag = str(c.get("case_tag") or c.get("key") or "")
+                                out_p = _find_frontier_case_image(gd, cat, tag, st) or (gd / cat / tag / st / f"{st}.png")
+                                dense_p = _find_frontier_case_image(db, cat, tag, d_st) if db is not None else None
+                                rows.append(
+                                    CandidateRow(
+                                        case_tag=tag,
+                                        category=cat,
+                                        output_path=out_p,
+                                        dense_path=dense_p,
+                                        source_key=str(c.get("source_key") or c.get("key") or "") or None,
+                                        instruction=str(c.get("instruction") or "") or None,
+                                        input_path=Path(str(c["image_path"])) if c.get("image_path") and Path(str(c["image_path"])).is_file() else None,
+                                    )
+                                )
+                            return rows
+
+                        return _load
+
+                    configs.append(
+                        CandidateConfig(
+                            schema=schema,
+                            run_dir=run_dir,
+                            model=model,
+                            benchmark=benchmark,
+                            method=method_canonical,
+                            cfg_mode=cfg_mode,
+                            config_id=cfg_id,
+                            source_file=str(gdir),
+                            reported_cases=len(cases),
+                            expected_cases=expected_cases,
+                            manifests=manifests,
+                            row_loader=_make_direct_loader(),
+                            notes="direct_frontier_fallback",
+                        )
+                    )
+    return configs
+
+
 def _parse_schema_a1_supported_sweep(run_dir: Path) -> list[CandidateConfig]:
     dense_cases = run_dir / "dense/no_model/selected_cases.jsonl"
     if not dense_cases.is_file():
         return []
     model, benchmark, cfg_mode = _infer_run_context(run_dir)
     manifests = [dense_cases]
+    configs: list[CandidateConfig] = []
     rows_csv = run_dir / "summary/rows.csv"
     if rows_csv.is_file():
-        return _group_strategy_rows_into_configs(
-            schema="supported_sweep",
-            run_dir=run_dir,
-            csv_path=rows_csv,
-            rows=_read_csv(rows_csv),
-            model=model,
-            benchmark=benchmark,
-            cfg_mode=cfg_mode,
-            manifests=manifests,
+        configs.extend(
+            _group_strategy_rows_into_configs(
+                schema="supported_sweep",
+                run_dir=run_dir,
+                csv_path=rows_csv,
+                rows=_read_csv(rows_csv),
+                model=model,
+                benchmark=benchmark,
+                cfg_mode=cfg_mode,
+                manifests=manifests,
+            )
         )
-
-    # Fallback: shallow CSVs inside depth <= 3 subdirs
-    configs: list[CandidateConfig] = []
-    for rel_glob in ("*_rows.csv", "*/*_rows.csv", "*/*/*_rows.csv"):
-        for rcsv in sorted(run_dir.glob(rel_glob)):
-            if "baseline_cache_backends" in rcsv.name and (rcsv.parent / "baseline_cache_backends_rows.csv").is_file() and rcsv.name != "baseline_cache_backends_rows.csv":
-                continue
+    else:
+        for rcsv in _find_shallow_row_csvs(run_dir, max_depth=4):
             rows = _read_csv(rcsv)
             if not rows:
                 continue
@@ -1965,6 +2296,22 @@ def _parse_schema_a1_supported_sweep(run_dir: Path) -> list[CandidateConfig]:
                     manifests=manifests,
                 )
             )
+
+    existing_keys = {(c.method or "", c.config_id) for c in configs}
+    configs.extend(
+        _collect_frontier_configs(
+            schema="supported_sweep",
+            run_dir=run_dir,
+            dense_cases_path=dense_cases,
+            dense_roots=(run_dir / "dense",),
+            search_parents=(run_dir,),
+            model=model,
+            benchmark=benchmark,
+            cfg_mode=cfg_mode,
+            manifests=manifests,
+            existing_keys=existing_keys,
+        )
+    )
     return configs
 
 
@@ -2315,22 +2662,7 @@ def _parse_schema_a2_avd_replay(run_dir: Path) -> list[CandidateConfig]:
 
 
 def _parse_schema_a3_rows_sweep(run_dir: Path) -> list[CandidateConfig]:
-    row_csvs: list[Path] = []
-    for rel_glob in (
-        "*_rows.csv",
-        "*/*_rows.csv",
-        "*/*/*_rows.csv",
-        "baseline_cache_backend_accuracy/baseline_cache_backends_rows.csv",
-        "n28/baseline_cache_backend_accuracy/baseline_cache_backends_rows.csv",
-    ):
-        for p in sorted(run_dir.glob(rel_glob)):
-            if p.name == "case_profile_rows.csv" or "full_dataset_replay" in p.parts:
-                continue
-            if p not in row_csvs:
-                row_csvs.append(p)
-    if not row_csvs:
-        return []
-
+    row_csvs = _find_shallow_row_csvs(run_dir, max_depth=4)
     model, benchmark, cfg_mode = _infer_run_context(run_dir)
     manifests = [
         p
@@ -2357,6 +2689,24 @@ def _parse_schema_a3_rows_sweep(run_dir: Path) -> list[CandidateConfig]:
                 benchmark=benchmark,
                 cfg_mode=cfg_mode,
                 manifests=manifests,
+            )
+        )
+
+    existing_keys = {(c.method or "", c.config_id) for c in out}
+    dense_cases = next((p for p in manifests if "baseline" in p.parts or (run_dir / "baseline").is_dir() or (run_dir / "n28/baseline").is_dir()), None)
+    if dense_cases is not None:
+        out.extend(
+            _collect_frontier_configs(
+                schema="rows_sweep",
+                run_dir=run_dir,
+                dense_cases_path=dense_cases,
+                dense_roots=(run_dir / "baseline", run_dir / "n28/baseline"),
+                search_parents=(run_dir, run_dir / "n28"),
+                model=model,
+                benchmark=benchmark,
+                cfg_mode=cfg_mode,
+                manifests=manifests,
+                existing_keys=existing_keys,
             )
         )
     return out
@@ -2607,22 +2957,22 @@ def parse_all_configs(discovered_dirs: list[Path]) -> list[CandidateConfig]:
 def _table1_distance(cfg: CandidateConfig, target: dict[str, float | None]) -> float:
     loss = 0.0
     if target["lpips"] is not None and cfg.mean_lpips is not None:
-        loss += abs(cfg.mean_lpips - float(target["lpips"]))
+        loss += 5.0 * abs(cfg.mean_lpips - float(target["lpips"]))
     elif target["lpips"] is not None:
-        loss += 0.25
+        loss += 1.0
     if target["psnr"] is not None and cfg.mean_psnr is not None and math.isfinite(cfg.mean_psnr):
-        loss += 0.03 * abs(cfg.mean_psnr - float(target["psnr"]))
+        loss += 0.02 * abs(cfg.mean_psnr - float(target["psnr"]))
     if target["ssim"] is not None and cfg.mean_ssim is not None:
-        loss += 0.4 * abs(cfg.mean_ssim - float(target["ssim"]))
+        loss += 0.5 * abs(cfg.mean_ssim - float(target["ssim"]))
     if target["speedup"] is not None and cfg.speedup is not None:
-        loss += 0.02 * abs(cfg.speedup - float(target["speedup"]))
+        loss += 0.05 * abs(cfg.speedup - float(target["speedup"]))
     elif target["latency_s"] is not None and cfg.latency_s is not None:
         loss += 0.005 * abs(cfg.latency_s - float(target["latency_s"]))
     # Prefer full non-oracle cfg_on runs slightly on ties
     if cfg.cfg_mode == "cfg_off":
-        loss += 0.015
+        loss += 0.01
     if "oracle" in cfg.notes.lower():
-        loss += 0.20
+        loss += 0.25
     return loss
 
 
@@ -2665,9 +3015,24 @@ def match_table1_candidates(
             continue
 
         expected_n = BENCHMARK_EXPECTED_CASES[cell[1]]
-        # Fast pre-ranking by Table 1 proximity, then verify PNG existence on the top 6
+        # Fast pre-ranking by Table 1 proximity, then verify PNG existence across top candidates and unique (run_dir, cfg_mode)
         cands.sort(key=lambda c: (abs((c.reported_cases or 0) - expected_n), _table1_distance(c, target)))
-        for c in cands[: max(6, top_k * 2)]:
+        to_check: list[CandidateConfig] = []
+        seen_check: set[int] = set()
+        for c in cands[: max(12, top_k * 3)]:
+            seen_check.add(id(c))
+            to_check.append(c)
+        seen_dir_cfg: set[tuple[Path, str]] = set()
+        for c in cands:
+            dc_key = (c.run_dir, c.cfg_mode)
+            if dc_key not in seen_dir_cfg:
+                seen_dir_cfg.add(dc_key)
+                if id(c) not in seen_check:
+                    seen_check.add(id(c))
+                    to_check.append(c)
+            if len(to_check) >= 24:
+                break
+        for c in to_check:
             c.load_rows()
 
         cands.sort(
@@ -2986,6 +3351,7 @@ def render_markdown_report(
     cache_stats: dict[str, int] | None,
     meta_index: BenchmarkMetadataIndex,
     discovered_dirs: list[Path],
+    all_configs: list[CandidateConfig],
     matched_table1: dict[tuple[str, str, str], list[CandidateConfig]],
     scored_groups: list[ScoredGroup],
     elapsed_s: float,
@@ -3146,13 +3512,38 @@ def render_markdown_report(
             th_rows,
         ))
 
-    if discovered_dirs:
+    if discovered_dirs or all_configs:
         lines.append("\n## 5. Discovered Historical Run Directories\n")
-        for d in discovered_dirs[:60]:
-            lines.append(f"- `{d}`")
-        if len(discovered_dirs) > 60:
-            lines.append(f"- ... ({len(discovered_dirs) - 60} more)")
-        lines.append("")
+        by_dir: dict[Path, list[CandidateConfig]] = defaultdict(list)
+        for c in all_configs:
+            if c.schema != "track_h_v5":
+                by_dir[c.run_dir].append(c)
+        all_run_dirs = sorted(set(discovered_dirs) | set(by_dir))
+        inv_rows: list[list[str]] = []
+        for rd in all_run_dirs[:80]:
+            try:
+                rel_rd = str(rd.relative_to(data_root))
+            except ValueError:
+                rel_rd = str(rd)
+            cfgs = by_dir.get(rd, [])
+            if not cfgs:
+                inv_rows.append([rel_rd, "-", "-", "-", "-", "(no parsed configs)"])
+                continue
+            schemas = ",".join(sorted({c.schema for c in cfgs}))
+            models = ",".join(sorted({c.model or "-" for c in cfgs}))
+            benches = ",".join(sorted({c.benchmark or "-" for c in cfgs}))
+            cfgs_mode = ",".join(sorted({c.cfg_mode for c in cfgs}))
+            m_counts: dict[str, int] = defaultdict(int)
+            for c in cfgs:
+                m_counts[c.method or "?"] += 1
+            m_summary = ", ".join(f"{m}({cnt})" for m, cnt in sorted(m_counts.items()))
+            inv_rows.append([rel_rd, schemas, models, benches, cfgs_mode, m_summary])
+        lines.append(_md_table(
+            ["Run Dir", "Schema", "Model", "Benchmark", "CFG", "Methods (#Configs)"],
+            inv_rows,
+        ))
+        if len(all_run_dirs) > 80:
+            lines.append(f"... ({len(all_run_dirs) - 80} more)\n")
 
     if meta_index.warnings:
         lines.append("\n## 6. Warnings\n")
@@ -3255,6 +3646,7 @@ def main(argv: list[str] | None = None) -> int:
             cache_stats=None,
             meta_index=meta_index,
             discovered_dirs=discovered_dirs,
+            all_configs=all_configs,
             matched_table1=matched_table1,
             scored_groups=[],
             elapsed_s=time.monotonic() - t0,
@@ -3393,6 +3785,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_stats=cache_stats,
         meta_index=meta_index,
         discovered_dirs=discovered_dirs,
+        all_configs=all_configs,
         matched_table1=matched_table1,
         scored_groups=scored_groups,
         elapsed_s=time.monotonic() - t0,

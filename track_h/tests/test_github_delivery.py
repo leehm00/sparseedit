@@ -1792,3 +1792,119 @@ def test_score_table1_clip_missing_model_graceful_exit(tmp_path, capsys, monkeyp
     assert "openai/clip-vit-base-patch32" in err
     assert "pytorch_model.bin" in err
 
+
+def test_score_table1_clip_cache_backends_and_supported_frontier_fallback(tmp_path):
+    import numpy as np
+    from PIL import Image
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_table1_clip_h20 as clip_t1
+
+    def write_png(path: Path, rgb: tuple[int, int, int]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        arr = np.full((16, 16, 3), rgb, dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(path)
+        return path
+
+    # 1. Debug name filters exact basenames smoke / dense_one_case while keeping normal names
+    assert clip_t1._is_debug_name("smoke") is True
+    assert clip_t1._is_debug_name("dense_one_case") is True
+    assert clip_t1._is_debug_name("gedit_qwen_edit_cache_scan_cfgoff_small") is True
+    assert clip_t1._is_debug_name("kontext_all_baselines_28step_full") is False
+
+    data_root = tmp_path / "data"
+
+    # 2. baseline_cache_backends_rows.csv with backend column under n28/baseline_cache_backend_accuracy/
+    qg_backends = data_root / "gedit_28_baseline_methods_full"
+    (qg_backends / "n28/baseline/no_model").mkdir(parents=True)
+    (qg_backends / "n28/baseline/no_model/selected_cases.jsonl").write_text(json.dumps({
+        "case_tag": "background_change_0001", "key": "0001", "category_slug": "background_change",
+        "instruction": "Change background",
+    }) + "\n")
+    qb_dense = write_png(qg_backends / "n28/baseline/frontier/ratio_1p0/background_change/background_change_0001/baseline/baseline.png", (50, 50, 50))
+    qb_cd = write_png(qg_backends / "n28/cachedit/res0p16/background_change_0001/cachedit.png", (52, 50, 50))
+    qb_tc = write_png(qg_backends / "n28/teacache/rel0p30/background_change_0001/teacache.png", (53, 50, 50))
+    qb_toca = write_png(qg_backends / "n28/toca/fr0p05/background_change_0001/toca.png", (54, 50, 50))
+    (qg_backends / "n28/baseline_cache_backend_accuracy").mkdir(parents=True)
+    (qg_backends / "n28/baseline_cache_backend_accuracy/baseline_cache_backends_rows.csv").write_text(
+        "backend,case_tag,group_name,category_slug,baseline_time_sec,backend_time_sec,speedup_vs_baseline,backend_psnr,backend_ssim,backend_lpips,baseline_image_path,backend_image_path\n"
+        f"cachedit,background_change_0001,res0p16,background_change,109.85,57.69,1.904,30.299,0.901,0.097,{qb_dense},{qb_cd}\n"
+        f"teacache,background_change_0001,rel0p30,background_change,109.85,57.06,1.925,31.766,0.969,0.050,{qb_dense},{qb_tc}\n"
+        f"toca_dit,background_change_0001,fr0p05,background_change,109.85,81.13,1.354,25.956,0.919,0.075,{qb_dense},{qb_toca}\n"
+    )
+
+    # 3. longcat_five_method_rows.csv with multiple distinct labels sharing the same profile
+    lc_g = data_root / "longcat_gedit_remaining_baselines_28step_cfgon_current_broad_v1"
+    (lc_g / "no_model").mkdir(parents=True)
+    (lc_g / "no_model/selected_cases.jsonl").write_text(json.dumps({
+        "case_tag": "background_change_0001", "category_slug": "background_change", "instruction": "Change background",
+    }) + "\n")
+    lc_gd = write_png(lc_g / "dense/background_change_0001/baseline.png", (60, 60, 60))
+    lc_se_bad = write_png(lc_g / "spotedit/bad/spotedit.png", (80, 60, 60))
+    lc_se_good = write_png(lc_g / "spotedit/good/spotedit.png", (62, 60, 60))
+    (lc_g / "longcat_five_method_rows.csv").write_text(
+        "method,label,case_id,strategy,profile,case_tag,category_slug,lpips_vs_dense,psnr_vs_dense,ssim_vs_dense,method_e2e_time_sec,baseline_e2e_time_sec,baseline_image_path,method_image_path\n"
+        f"SpotEdit,spot_aggr,SpotEdit_spot_aggr,spotedit_paper,paper,background_change_0001,background_change,0.130,24.0,0.950,25.0,49.19,{lc_gd},{lc_se_bad}\n"
+        f"SpotEdit,spot_target,SpotEdit_spot_target,spotedit_paper,paper,background_change_0001,background_change,0.056,28.712,0.984,32.23,49.19,{lc_gd},{lc_se_good}\n"
+    )
+
+    # 4. Direct frontier/ fallback under kontext_all_baselines_28step_full/longcat_cfgon (no summary/rows.csv)
+    lc_k = data_root / "kontext_all_baselines_28step_full/longcat_cfgon"
+    (lc_k / "dense/no_model").mkdir(parents=True)
+    (lc_k / "dense/no_model/selected_cases.jsonl").write_text(json.dumps({
+        "key": "global_0000_00", "category_slug": "instruction_editing_global", "instruction": "Turn sky orange",
+    }) + "\n")
+    write_png(lc_k / "dense/baseline/instruction_editing_global/global_0000_00/baseline/baseline.png", (70, 70, 70))
+    write_png(lc_k / "cachedit/baseline/frontier/ratio_1p0/instruction_editing_global/global_0000_00/baseline/baseline.png", (71, 70, 70))
+    write_png(lc_k / "teacache/baseline/rel0p15/frontier/ratio_1p0/instruction_editing_global/global_0000_00/baseline/baseline.png", (72, 70, 70))
+    write_png(lc_k / "spotedit/default/frontier/ratio_1p0/instruction_editing_global/global_0000_00/spotedit_paper/spotedit_paper.png", (73, 70, 70))
+
+    # 5. Bounded FLUX walk finds deep exhaustive sweep and skips smoke/
+    flux_ex = data_root / "flux/results/flux-kontext/kontext/true_cfg_off/exhaustive"
+    (flux_ex / "shared/no_model").mkdir(parents=True)
+    (flux_ex / "shared/no_model/cases.jsonl").write_text(json.dumps({
+        "category_slug": "instruction_editing_global", "case_tag": "global_0000_00", "instruction": "Turn sky orange",
+    }) + "\n")
+    fx_d = write_png(flux_ex / "runs/dense/default/dense/instruction_editing_global/global_0000_00/output.png", (80, 80, 80))
+    fx_cd = write_png(flux_ex / "runs/cache_dit/r1/cache_dit/instruction_editing_global/global_0000_00/output.png", (81, 80, 80))
+    (flux_ex / "sweep_manifest.json").write_text(json.dumps({
+        "dataset_format": "kontext_jsonl",
+        "configs": [
+            {"config_id": "dense_default", "method": "dense", "variant_id": "default", "output_root": str(flux_ex / "runs/dense/default")},
+            {"config_id": "cache_dit_r1", "method": "cache_dit", "variant_id": "r1", "output_root": str(flux_ex / "runs/cache_dit/r1")},
+        ],
+    }))
+    flux_smoke = data_root / "flux/results/flux-kontext/gedit/true_cfg_off/smoke"
+    flux_smoke.mkdir(parents=True)
+    (flux_smoke / "sweep_manifest.json").write_text(json.dumps({"configs": []}))
+
+    discovered = clip_t1.discover_run_directories(data_root, [])
+    assert flux_ex.resolve() in discovered
+    assert flux_smoke.resolve() not in discovered
+
+    out_disc = tmp_path / "disc_out"
+    rc = clip_t1.main([
+        "--discover",
+        "--data-root", str(data_root),
+        "--clip-model", str(tmp_path / "no_clip"),
+        "--output-dir", str(out_disc),
+        "--quiet",
+    ])
+    assert rc == 0
+    disc_json = json.loads((out_disc / "table1_clip_discovery.json").read_text())["matched_cells"]
+    assert disc_json["Qwen-Image-Edit|GEdit-Bench|Cache-DiT"][0]["config_id"] == "n28/cachedit__res0p16"
+    assert disc_json["Qwen-Image-Edit|GEdit-Bench|TeaCache"][0]["config_id"] == "n28/teacache__rel0p30"
+    assert disc_json["Qwen-Image-Edit|GEdit-Bench|ToCa"][0]["config_id"] == "n28/toca_dit__fr0p05"
+    assert disc_json["LongCat-Image-Edit|GEdit-Bench|SpotEdit"][0]["config_id"] == "spot_target"
+    assert disc_json["LongCat-Image-Edit|KontextBench|Cache-DiT"][0]["existing_candidate_pngs"] == 1
+    assert disc_json["LongCat-Image-Edit|KontextBench|TeaCache"][0]["existing_candidate_pngs"] == 1
+    assert disc_json["LongCat-Image-Edit|KontextBench|SpotEdit"][0]["existing_candidate_pngs"] == 1
+    assert disc_json["FLUX.1 Kontext Dev|KontextBench|Cache-DiT"][0]["config_id"] == "cache_dit_r1"
+    md = (out_disc / "table1_clip_discovery.md").read_text()
+    assert "## 5. Discovered Historical Run Directories" in md
+    assert "Methods (#Configs)" in md
+    assert "flux/results/flux-kontext/kontext/true_cfg_off/exhaustive" in md
+
+
