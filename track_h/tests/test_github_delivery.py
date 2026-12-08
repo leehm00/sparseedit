@@ -1929,3 +1929,235 @@ def test_score_table1_clip_cache_backends_and_supported_frontier_fallback(tmp_pa
     assert "flux/results/flux-kontext/kontext/true_cfg_off/exhaustive" in md
 
 
+def test_score_table1_clip_track_h_model_inference_and_cfg_degenerate_ranking(tmp_path, monkeypatch):
+    import numpy as np
+    from PIL import Image
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_table1_clip_h20 as clip_t1
+
+    def write_png(path: Path, rgb: tuple[int, int, int]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        arr = np.full((16, 16, 3), rgb, dtype=np.uint8)
+        Image.fromarray(arr, mode="RGB").save(path)
+        return path
+
+    data_root = tmp_path / "data"
+
+    # 1. Track H + H8 nested under `flux/results/flux-kontext/sparseedit-track-h/...` (path contains "flux")
+    ref_run = data_root / "flux/results/flux-kontext/sparseedit-track-h/h20-v5-ref"
+    h8_run = data_root / "flux/results/flux-kontext/sparseedit-track-h/h20-v5-h8"
+    q_ref = write_png(ref_run / "H1/768/dense_q.png", (40, 50, 60))
+    f_ref = write_png(ref_run / "H2/768/dense_f.png", (70, 80, 90))
+    l_ref = write_png(ref_run / "H3/1024/dense_l.png", (100, 110, 120))
+    for st, res, png in (("H1", 768, "768/dense_q.png"), ("H2", 768, "768/dense_f.png"), ("H3", 1024, "1024/dense_l.png")):
+        (ref_run / st / "requests.json").write_text(json.dumps([
+            {
+                "resolution": res, "split": "online_heldout", "ratio": 0.2, "repetition": 0,
+                "source_id": "s0", "case_tag": "background_change_0001", "arm": "dense",
+                "instruction": "Change background", "png": png,
+            }
+        ]))
+    write_png(h8_run / "H8/shards/qwen-masked-768/heldout/out.png", (42, 50, 60))
+    write_png(h8_run / "H8/shards/qwen-masked-768/cal3/dense.png", (40, 50, 60))
+    write_png(h8_run / "H8/shards/selector-a-768/heldout/fwd.png", (72, 80, 90))
+    write_png(h8_run / "H8/shards/diag-longcat-1024/diag/lc.png", (102, 110, 120))
+    (h8_run / "H8/requests.json").write_text(json.dumps([
+        {
+            "resolution": 768, "split": "cal3", "ratio": 0.2, "repetition": 0,
+            "source_id": "cal0", "case_tag": "background_change_cal0", "arm": "dense",
+            "instruction": "Change background", "png": "shards/qwen-masked-768/cal3/dense.png",
+        },
+        {
+            "resolution": 768, "split": "online_heldout", "ratio": 0.2, "repetition": 0,
+            "source_id": "s0", "case_tag": "background_change_0001", "arm": "online_kb_masked",
+            "instruction": "Change background", "png": "shards/qwen-masked-768/heldout/out.png",
+        },
+        {
+            "resolution": 768, "split": "online_heldout", "ratio": 0.2, "repetition": 0,
+            "source_id": "s0", "case_tag": "background_change_0001", "arm": "forward",
+            "instruction": "Change background", "png": "shards/selector-a-768/heldout/fwd.png",
+        },
+        {
+            "resolution": 1024, "split": "diag_longcat", "ratio": 0.2, "repetition": 0,
+            "source_id": "s0", "case_tag": "background_change_0001", "arm": "sparse_graph_sidestream",
+            "instruction": "Change background", "png": "shards/diag-longcat-1024/diag/lc.png",
+        },
+    ]))
+
+    # Automatic discovery ignores sparseedit-track-h
+    (ref_run / "H2/sweep_manifest.json").write_text(json.dumps({"configs": []}))
+    auto_dirs = clip_t1.discover_run_directories(data_root, [])
+    assert not any("sparseedit-track-h" in d.parts for d in auto_dirs)
+
+    th_configs = clip_t1._parse_schema_d_track_h(
+        h8_run, ref_run_dir=ref_run, assets_dir=tmp_path / "no_assets", gedit_dataset=None,
+    )
+    by_arm = {c.config_id.rsplit("|", 1)[-1]: c for c in th_configs}
+    assert by_arm["online_kb_masked"].model == "Qwen-Image-Edit"
+    assert by_arm["forward"].model == "FLUX.1 Kontext Dev"
+    assert by_arm["sparse_graph_sidestream"].model == "LongCat-Image-Edit"
+    assert by_arm["online_kb_masked"].load_rows()[0].dense_path == q_ref.resolve()
+    assert by_arm["forward"].load_rows()[0].dense_path == f_ref.resolve()
+    assert by_arm["sparse_graph_sidestream"].load_rows()[0].dense_path == l_ref.resolve()
+
+    # 2. Degenerate dense-copy frontier penalty (rel0p05 == dense vs rel0p20 != dense) & --prefer-cfg cfg_on
+    lc_on = data_root / "kontext_all_baselines_28step_full/longcat_cfgon"
+    lc_off = data_root / "kontext_all_baselines_28step_full/longcat_cfgoff"
+    for root_dir in (lc_on, lc_off):
+        (root_dir / "dense/no_model").mkdir(parents=True)
+        (root_dir / "dense/no_model/selected_cases.jsonl").write_text(json.dumps({
+            "key": "global_0000_00", "category_slug": "instruction_editing_global", "instruction": "Turn sky orange",
+        }) + "\n")
+    write_png(lc_on / "dense/baseline/instruction_editing_global/global_0000_00/baseline/baseline.png", (70, 70, 70))
+    write_png(lc_on / "teacache/rel0p05/frontier/ratio_1p0/instruction_editing_global/global_0000_00/baseline/baseline.png", (70, 70, 70))
+    write_png(lc_on / "teacache/rel0p20/frontier/ratio_1p0/instruction_editing_global/global_0000_00/baseline/baseline.png", (75, 70, 70))
+    write_png(lc_on / "regione/default/frontier/ratio_1p0/instruction_editing_global/global_0000_00/regione/regione.png", (74, 70, 70))
+    write_png(lc_off / "dense/baseline/instruction_editing_global/global_0000_00/baseline/baseline.png", (80, 80, 80))
+    write_png(lc_off / "regione/default/frontier/ratio_1p0/instruction_editing_global/global_0000_00/regione/regione.png", (84, 80, 80))
+
+    disc_dirs = clip_t1.discover_run_directories(data_root, [])
+    parsed = clip_t1.parse_all_configs(disc_dirs)
+    matched_on = clip_t1.match_table1_candidates(parsed, top_k=2, prefer_cfg="cfg_on")
+    tc_cands = matched_on[("LongCat-Image-Edit", "KontextBench", "TeaCache")]
+    assert "rel0p20" in tc_cands[0].config_id
+    assert "degenerate_dense_copy" in tc_cands[1].notes
+    re_cands = matched_on[("LongCat-Image-Edit", "KontextBench", "RegionE")]
+    assert re_cands[0].cfg_mode == "cfg_on"
+    assert len(re_cands) == 2 and re_cands[1].cfg_mode == "cfg_off"
+
+    # Verify CLI --discover --prefer-cfg cfg_on --top-k-per-cell 2 renders both ranks cleanly
+    out_disc = tmp_path / "disc_cfgon"
+    rc = clip_t1.main([
+        "--discover",
+        "--data-root", str(data_root),
+        "--prefer-cfg", "cfg_on",
+        "--top-k-per-cell", "2",
+        "--clip-model", str(tmp_path / "no_clip"),
+        "--output-dir", str(out_disc),
+        "--quiet",
+    ])
+    assert rc == 0
+    md_disc = (out_disc / "table1_clip_discovery.md").read_text()
+    assert "#1: regione/default/frontier/ratio_1p0/regione" in md_disc
+    assert "#2: regione/default/frontier/ratio_1p0/regione" in md_disc
+
+    # Verify pure --track-h-run + --stage-filter + --split-filter + graceful missing-LPIPS warning
+    fake_clip = tmp_path / "fake_clip_th"
+    fake_clip.mkdir()
+    monkeypatch.setattr(
+        clip_t1,
+        "discover_clip_model_dir",
+        lambda explicit=None: ({
+            "id": clip_t1.ENCODER_ID, "local_dir": str(fake_clip), "ready": True, "exact_frozen_match": True,
+            "matched_pinned_files": 8, "total_pinned_files": 8, "mismatched_hashes": [], "weight_format": "pytorch_model.bin",
+        }, [str(fake_clip)]),
+    )
+
+    class _FakeCLIPScorer:
+        def __init__(self, spec, *, device="auto", batch_size=None, cpu_threads=4):
+            self.device = "cpu"
+            self.batch_size = 4
+            self.identity = {
+                "encoder_id": clip_t1.ENCODER_ID, "local_dir": str(fake_clip), "exact_frozen_match": True,
+                "matched_pinned_files": 8, "total_pinned_files": 8, "mismatched_hashes": [],
+                "weight_format": "pytorch_model.bin", "device": "cpu", "dtype": "float32",
+                "attn_implementation": "eager", "allow_tf32": False,
+                "processor_classes": {"image": "FakeImg", "text": "FakeTok"},
+                "model_class": "FakeCLIP", "versions": {"torch": "2.x", "transformers": "5.x"},
+            }
+
+        def ensure_cached(self, cache, *, image_paths, in_memory_images, texts):
+            for digest, p in image_paths.items():
+                if digest not in cache.images:
+                    cache.image_misses += 1
+                    arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float64).mean(axis=(0, 1))
+                    vec = np.zeros(8, dtype=np.float64)
+                    vec[:3] = arr + 1.0
+                    cache.images[digest] = clip_t1.normalize_features(vec)
+            for txt in set(texts):
+                if txt not in cache.texts:
+                    cache.text_misses += 1
+                    vec = np.zeros(8, dtype=np.float64)
+                    vec[:3] = np.array([100.0 + len(txt), 90.0, 80.0])
+                    cache.texts[txt] = (clip_t1.normalize_features(vec), len(txt.split()))
+
+    monkeypatch.setattr(clip_t1, "FrozenCLIPScorer", _FakeCLIPScorer)
+    out_th = tmp_path / "out_th_only"
+    rc_th = clip_t1.main([
+        "--track-h-run", str(h8_run),
+        "--track-h-ref-run", str(ref_run),
+        "--stage-filter", "H8",
+        "--split-filter", "online_heldout",
+        "--compute-lpips",
+        "--lpips-alex-weights", str(tmp_path / "missing_alex.pth"),
+        "--gedit-dataset", str(tmp_path / "no_gedit"),
+        "--kontext-dataset", str(tmp_path / "no_kontext"),
+        "--output-dir", str(out_th),
+        "--quiet",
+    ])
+    assert rc_th == 0
+    md_th = (out_th / "table1_clip_summary.md").read_text()
+    assert "## 2. Historical Paper Table 1 Disk Coverage" not in md_th
+    assert "## 4. Track H v5 / H8 Frozen CLIP Summary" in md_th
+    assert "| LPIPS↓ |" in md_th
+    assert "## 6. Warnings" in md_th
+    th_json = json.loads((out_th / "table1_clip_summary.json").read_text())
+    assert th_json["lpips_status"].startswith("UNAVAILABLE_OFFLINE")
+    th_models = {g["config_id"]: g["model"] for g in th_json["groups"]}
+    assert th_models == {
+        "H8|r768|online_heldout|k20|online_kb_masked": "Qwen-Image-Edit",
+        "H8|r768|online_heldout|k20|forward": "FLUX.1 Kontext Dev",
+    }
+
+
+def test_score_table1_clip_offline_lpips_parity_and_fallback(tmp_path, monkeypatch):
+    import importlib.util
+    import numpy as np
+    from PIL import Image
+
+    scripts_dir = Path(__file__).resolve().parents[2] / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import score_table1_clip_h20 as clip_t1
+
+    # 1. Missing weights graceful discovery & error
+    monkeypatch.delenv("TORCH_HOME", raising=False)
+    missing_path = tmp_path / "missing_alexnet.pth"
+    with pytest.raises(FileNotFoundError):
+        clip_t1.OfflineLPIPSScorer(missing_path, device="cpu")
+    p_found, searched = clip_t1.discover_lpips_alex_weights(missing_path)
+    assert searched and searched[0] == str(missing_path)
+
+    if importlib.util.find_spec("lpips") is None or importlib.util.find_spec("torchvision") is None:
+        pytest.skip("lpips or torchvision unavailable in environment")
+    if p_found is None:
+        pytest.skip("alexnet-owt-7be5be79.pth not cached locally for offline LPIPS parity test")
+
+    import lpips
+    import torch
+
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    rng = np.random.default_rng(7)
+    arr_a = rng.integers(0, 255, size=(64, 64, 3), dtype=np.uint8)
+    arr_b = np.clip(arr_a.astype(np.int16) + 25, 0, 255).astype(np.uint8)
+    Image.fromarray(arr_a, mode="RGB").save(img_a)
+    Image.fromarray(arr_b, mode="RGB").save(img_b)
+
+    offline = clip_t1.OfflineLPIPSScorer(p_found, device="cpu")
+    assert offline.score_pair_paths(img_a, img_a) == 0.0
+    val_off = offline.score_pair_paths(img_b, img_a)
+
+    ref_net = lpips.LPIPS(net="alex", pretrained=True, verbose=False).eval()
+    ta = torch.from_numpy(arr_a.astype(np.float32) / 127.5 - 1.0).permute(2, 0, 1).unsqueeze(0)
+    tb = torch.from_numpy(arr_b.astype(np.float32) / 127.5 - 1.0).permute(2, 0, 1).unsqueeze(0)
+    with torch.inference_mode():
+        val_ref = float(ref_net(tb, ta).item())
+    assert val_off > 0.0
+    assert abs(val_off - val_ref) < 1e-6
+
+
+

@@ -882,6 +882,112 @@ class FrozenCLIPScorer:
         }
 
 
+ALEXNET_FILENAME = "alexnet-owt-7be5be79.pth"
+
+
+def discover_lpips_alex_weights(explicit: Path | None = None) -> tuple[Path | None, list[str]]:
+    """Locate cached torchvision AlexNet weights offline without triggering downloads."""
+    candidates: list[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    torch_home = os.environ.get("TORCH_HOME")
+    if torch_home:
+        candidates.append(Path(torch_home) / "hub" / "checkpoints" / ALEXNET_FILENAME)
+    candidates.extend([
+        Path.home() / ".cache" / "torch" / "hub" / "checkpoints" / ALEXNET_FILENAME,
+        Path("/data7/homie/.cache/torch/hub/checkpoints") / ALEXNET_FILENAME,
+        Path("/data7/homie/models") / ALEXNET_FILENAME,
+    ])
+    searched: list[str] = []
+    seen: set[Path] = set()
+    for raw in candidates:
+        p = raw.expanduser()
+        key = p.resolve() if p.exists() else p
+        if key in seen:
+            continue
+        seen.add(key)
+        searched.append(str(p))
+        if p.is_file():
+            return p.resolve(), searched
+    return None, searched
+
+
+class OfflineLPIPSScorer:
+    """Strictly-offline AlexNet LPIPS v0.1 scorer matching lpips.LPIPS(net='alex')."""
+
+    def __init__(self, alex_weights: Path | None = None, *, device: str = "auto") -> None:
+        import lpips
+        import torch
+        from torchvision import models as tv
+
+        alex_path, searched = alex_weights, []
+        if alex_path is None:
+            alex_path, searched = discover_lpips_alex_weights()
+        elif not alex_path.is_file():
+            searched = [str(alex_path)]
+            alex_path = None
+        if alex_path is None:
+            raise FileNotFoundError(f"Offline {ALEXNET_FILENAME} not found in: {searched}")
+
+        linear_path = Path(lpips.__file__).resolve().parent / "weights" / "v0.1" / "alex.pth"
+        if not linear_path.is_file():
+            raise FileNotFoundError(f"LPIPS v0.1 linear calibration weights missing: {linear_path}")
+
+        self.device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+        self.alex_weights_path = str(alex_path)
+
+        try:
+            tv_alex = tv.alexnet(weights=None)
+        except TypeError:
+            tv_alex = tv.alexnet(pretrained=False)
+        try:
+            alex_sd = torch.load(alex_path, map_location="cpu", weights_only=True)
+        except TypeError:
+            alex_sd = torch.load(alex_path, map_location="cpu")
+        tv_alex.load_state_dict(alex_sd)
+
+        # pnet_rand=True skips downloading AlexNet inside lpips while pretrained=True still loads local v0.1/alex.pth.
+        net = lpips.LPIPS(net="alex", pretrained=True, pnet_rand=True, model_path=str(linear_path), verbose=False)
+        slice_ranges = (
+            (net.net.slice1, range(2)),
+            (net.net.slice2, range(2, 5)),
+            (net.net.slice3, range(5, 8)),
+            (net.net.slice4, range(8, 10)),
+            (net.net.slice5, range(10, 12)),
+        )
+        for dst_slice, idx_range in slice_ranges:
+            for idx in idx_range:
+                getattr(dst_slice, str(idx)).load_state_dict(tv_alex.features[idx].state_dict())
+
+        for param in net.parameters():
+            param.requires_grad = False
+        self.net = net.eval().to(self.device)
+        self._torch = torch
+
+    def _load_rgb_tensor(self, path: Path, *, resize_to: tuple[int, int] | None = None):
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(path) as im:
+            rgb = im.convert("RGB")
+            size = rgb.size
+            if resize_to is not None and size != resize_to:
+                rgb = rgb.resize(resize_to, Image.Resampling.BICUBIC)
+            arr = np.asarray(rgb, dtype=np.float32) / 127.5 - 1.0
+        tensor = self._torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        return tensor, size
+
+    def score_pair_paths(self, out_path: Path, dense_path: Path, *, same_sha: bool = False) -> float:
+        """Compute LPIPS v0.1 distance between candidate output PNG and paired dense PNG."""
+        if same_sha or out_path.resolve() == dense_path.resolve():
+            return 0.0
+        t_dense, dense_size = self._load_rgb_tensor(dense_path)
+        t_out, _ = self._load_rgb_tensor(out_path, resize_to=dense_size)
+        with self._torch.inference_mode():
+            val = float(self.net(t_out, t_dense).item())
+        return val
+
+
 # ---------------------------------------------------------------------------
 # Offline Benchmark Metadata & Source Image Index
 # ---------------------------------------------------------------------------
@@ -1404,6 +1510,8 @@ def discover_run_directories(
         if not allow_debug and not include_debug and _is_debug_name(p.name):
             return
         rp = p.resolve()
+        if not allow_debug and "sparseedit-track-h" in rp.parts:
+            return
         if rp in seen:
             return
         seen.add(rp)
@@ -2775,6 +2883,49 @@ def _load_track_h_asset_inputs(assets_dir: Path, gedit_dataset: Path | None) -> 
     return out
 
 
+def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
+    """Infer canonical model from stage and relative row fields (ignoring absolute run path)."""
+    if st == "H1":
+        return "Qwen-Image-Edit"
+    if st in ("H2", "H7"):
+        return "FLUX.1 Kontext Dev"
+    if st == "H3":
+        return "LongCat-Image-Edit"
+    if st in ("H6", "H8"):
+        png_rel = str(row.get("png") or "").lower()
+        spl_l = str(row.get("split") or "").lower()
+        arm_l = str(row.get("arm") or "").lower()
+        if (
+            "longcat" in png_rel
+            or "longcat" in spl_l
+            or arm_l in ("sparse_graph", "sparse_graph_sidestream")
+        ):
+            return "LongCat-Image-Edit"
+        if (
+            "qwen" in png_rel
+            or "qwen" in spl_l
+            or spl_l == "h6_trajectory"
+            or arm_l in (
+                "masked_joint_cfg_b2",
+                "varlen_joint_cfg_b2",
+                "cond_persist_b1",
+                "online_kb_masked",
+                "online_kb",
+                "b1_eager",
+                "forced_b1_eager",
+                "forced_varlen_eager",
+                "forced_varlen_graph",
+                "b1_decision_terminal_b2",
+                "serial_graph",
+                "varlen_eager",
+                "varlen_graph",
+            )
+        ):
+            return "Qwen-Image-Edit"
+        return "FLUX.1 Kontext Dev"
+    return "FLUX.1 Kontext Dev"
+
+
 def _parse_schema_d_track_h(
     run_dir: Path,
     *,
@@ -2823,49 +2974,34 @@ def _parse_schema_d_track_h(
 
     asset_inputs = _load_track_h_asset_inputs(assets_dir, gedit_dataset)
 
-    # Flatten rows by (stage, resolution, split, budget_pct, arm)
-    dense_lookup: dict[tuple[str, int, str, int, str, int], Path] = {}
-    stage_fallback_dense: dict[tuple[str, int, str], Path] = {}
-    for stage_n, sdir, lst in stage_requests:
-        for r in lst:
-            if r.get("arm") == "dense" and r.get("png"):
-                p = (r["_base_dir"] / r["png"]).resolve()
-                if p.is_file():
-                    res = int(r.get("resolution") or 0)
-                    spl = str(r.get("split") or "")
-                    bpct = round(100 * float(r.get("ratio") or 0.0))
-                    rep = int(r.get("repetition") or 0)
-                    src_id = str(r.get("source_id") or "")
-                    dense_lookup[(stage_n, res, spl, bpct, src_id, rep)] = p
-                    stage_fallback_dense.setdefault((stage_n, res, src_id), p)
-
-    grouped: dict[tuple[str, int, str, int, str], list[dict[str, Any]]] = defaultdict(list)
-    for st, sdir, lst in stage_requests:
+    # Flatten rows by (stage, model, resolution, split, budget_pct, arm)
+    dense_lookup: dict[tuple[str, str, int, str, int, str, int], Path] = {}
+    stage_fallback_dense: dict[tuple[str, str, int, str], Path] = {}
+    grouped: dict[tuple[str, str, int, str, int, str], list[dict[str, Any]]] = defaultdict(list)
+    for st, _sdir, lst in stage_requests:
         for r in lst:
             res = int(r.get("resolution") or 0)
             spl = str(r.get("split") or "")
             bpct = round(100 * float(r.get("ratio") or 0.0))
             arm = str(r.get("arm") or "")
+            rep = int(r.get("repetition") or 0)
+            src_id = str(r.get("source_id") or "")
+            row_model = _infer_track_h_row_model(st, r)
             r["_stage"] = st
-            grouped[(st, res, spl, bpct, arm)].append(r)
-
-    def _infer_stage_model(st: str, sdir: Path, arm: str) -> str:
-        if st in ("H1", "H6"):
-            return "FLUX.1 Kontext Dev" if "flux" in str(sdir).lower() else "Qwen-Image-Edit"
-        if st == "H2":
-            return "FLUX.1 Kontext Dev"
-        if st == "H3":
-            return "LongCat-Image-Edit"
-        return canonicalize_model(f"{sdir} {arm}") or "Qwen-Image-Edit"
+            r["_model"] = row_model
+            if arm == "dense" and r.get("png"):
+                p = (r["_base_dir"] / r["png"]).resolve()
+                if p.is_file():
+                    dense_lookup[(st, row_model, res, spl, bpct, src_id, rep)] = p
+                    stage_fallback_dense.setdefault((st, row_model, res, src_id), p)
+            grouped[(st, row_model, res, spl, bpct, arm)].append(r)
 
     out: list[CandidateConfig] = []
-    for (st, res, spl, bpct, arm), grp in sorted(grouped.items()):
-        sdir = grp[0]["_base_dir"]
-        model = _infer_stage_model(st, sdir, arm)
+    for (st, model, res, spl, bpct, arm), grp in sorted(grouped.items()):
         ref_stage = "H1" if model == "Qwen-Image-Edit" else ("H2" if model == "FLUX.1 Kontext Dev" else "H3")
         config_id = f"{st}|r{res}|{spl}|k{bpct:02d}|{arm}"
 
-        def _make_th_loader(items=grp, st_n=st, r_st=ref_stage) -> Callable[[], list[CandidateRow]]:
+        def _make_th_loader(items=grp, st_n=st, mod_n=model, r_st=ref_stage) -> Callable[[], list[CandidateRow]]:
             def _load() -> list[CandidateRow]:
                 crows: list[CandidateRow] = []
                 for r in items:
@@ -2881,9 +3017,9 @@ def _parse_schema_d_track_h(
                     tag = str(r.get("case_tag") or src_id)
                     fb_split = {"independent": "fixed_indep6", "warm1536_session": "warm1536_ref"}.get(spl_s, spl_s)
                     dp = (
-                        dense_lookup.get((st_n, res_i, spl_s, bpct_i, src_id, rep))
-                        or dense_lookup.get((r_st, res_i, spl_s, bpct_i, src_id, rep))
-                        or stage_fallback_dense.get((st_n, res_i, src_id))
+                        dense_lookup.get((st_n, mod_n, res_i, spl_s, bpct_i, src_id, rep))
+                        or dense_lookup.get((r_st, mod_n, res_i, spl_s, bpct_i, src_id, rep))
+                        or stage_fallback_dense.get((st_n, mod_n, res_i, src_id))
                         or ref_dense_exact.get((r_st, res_i, spl_s, src_id))
                         or ref_dense_exact.get((r_st, res_i, fb_split, src_id))
                         or ref_dense_src.get((r_st, res_i, src_id))
@@ -2918,7 +3054,7 @@ def _parse_schema_d_track_h(
                 model=model,
                 benchmark="GEdit-Bench",
                 method="Dense" if arm == "dense" else "TrackH",
-                cfg_mode="cfg_on" if model != "LongCat-Image-Edit" else "cfg_off",
+                cfg_mode="cfg_on",
                 config_id=config_id,
                 source_file=str(run_dir / st),
                 reported_cases=len(grp),
@@ -2954,7 +3090,12 @@ def parse_all_configs(discovered_dirs: list[Path]) -> list[CandidateConfig]:
 # ---------------------------------------------------------------------------
 
 
-def _table1_distance(cfg: CandidateConfig, target: dict[str, float | None]) -> float:
+def _table1_distance(
+    cfg: CandidateConfig,
+    target: dict[str, float | None],
+    *,
+    prefer_cfg: str = "none",
+) -> float:
     loss = 0.0
     if target["lpips"] is not None and cfg.mean_lpips is not None:
         loss += 5.0 * abs(cfg.mean_lpips - float(target["lpips"]))
@@ -2968,8 +3109,20 @@ def _table1_distance(cfg: CandidateConfig, target: dict[str, float | None]) -> f
         loss += 0.05 * abs(cfg.speedup - float(target["speedup"]))
     elif target["latency_s"] is not None and cfg.latency_s is not None:
         loss += 0.005 * abs(cfg.latency_s - float(target["latency_s"]))
-    # Prefer full non-oracle cfg_on runs slightly on ties
-    if cfg.cfg_mode == "cfg_off":
+    if target["lpips"] is not None and float(target["lpips"]) > 0 and "degenerate_dense_copy" in cfg.notes.lower():
+        loss += 5.0
+    if prefer_cfg == "cfg_on":
+        if cfg.cfg_mode == "cfg_off":
+            loss += 2.0
+        elif cfg.cfg_mode == "unknown":
+            loss += 0.5
+    elif prefer_cfg == "cfg_off":
+        if cfg.cfg_mode == "cfg_on":
+            loss += 2.0
+        elif cfg.cfg_mode == "unknown":
+            loss += 0.5
+    elif cfg.cfg_mode == "cfg_off":
+        # Prefer full non-oracle cfg_on runs slightly on ties
         loss += 0.01
     if "oracle" in cfg.notes.lower():
         loss += 0.25
@@ -2981,10 +3134,14 @@ def match_table1_candidates(
     *,
     spec_entries: list[dict[str, Any]] | None = None,
     top_k: int = 1,
+    prefer_cfg: str = "none",
+    cfg_filter: str = "all",
 ) -> dict[tuple[str, str, str], list[CandidateConfig]]:
     """Rank and match discovered CandidateConfigs to the 48 Table 1 cells."""
     by_cell: dict[tuple[str, str, str], list[CandidateConfig]] = defaultdict(list)
     for cfg in configs:
+        if cfg_filter != "all" and cfg.cfg_mode != cfg_filter:
+            continue
         if cfg.model in MODELS and cfg.benchmark in BENCHMARKS and cfg.method in METHODS:
             by_cell[(cfg.model, cfg.benchmark, cfg.method)].append(cfg)
 
@@ -3000,12 +3157,12 @@ def match_table1_candidates(
         pinned = spec_map.get(cell)
         if pinned:
             run_filter = str(Path(pinned["run_dir"]).resolve()) if pinned.get("run_dir") else None
-            cfg_filter = pinned.get("config_id")
+            cfg_filter_id = pinned.get("config_id")
             filtered = [
                 c
                 for c in cands
                 if (run_filter is None or str(c.run_dir.resolve()) == run_filter)
-                and (cfg_filter is None or c.config_id == cfg_filter)
+                and (cfg_filter_id is None or c.config_id == cfg_filter_id)
             ]
             if filtered:
                 cands = filtered
@@ -3016,7 +3173,7 @@ def match_table1_candidates(
 
         expected_n = BENCHMARK_EXPECTED_CASES[cell[1]]
         # Fast pre-ranking by Table 1 proximity, then verify PNG existence across top candidates and unique (run_dir, cfg_mode)
-        cands.sort(key=lambda c: (abs((c.reported_cases or 0) - expected_n), _table1_distance(c, target)))
+        cands.sort(key=lambda c: (abs((c.reported_cases or 0) - expected_n), _table1_distance(c, target, prefer_cfg=prefer_cfg)))
         to_check: list[CandidateConfig] = []
         seen_check: set[int] = set()
         for c in cands[: max(12, top_k * 3)]:
@@ -3033,14 +3190,32 @@ def match_table1_candidates(
             if len(to_check) >= 24:
                 break
         for c in to_check:
-            c.load_rows()
+            loaded = c.load_rows()
+            if (
+                c.method != "Dense"
+                and c.mean_lpips is None
+                and (c.existing_candidate_pngs or 0) > 0
+                and (c.existing_dense_pngs or 0) > 0
+                and "degenerate_dense_copy" not in c.notes
+            ):
+                paired_probe = [
+                    r for r in loaded
+                    if r.output_path.is_file() and r.dense_path is not None and r.dense_path.is_file()
+                ][:3]
+                if paired_probe and all(
+                    r.output_path.resolve() == r.dense_path.resolve()
+                    or sha256_file(r.output_path) == sha256_file(r.dense_path)
+                    for r in paired_probe
+                    if r.dense_path is not None
+                ):
+                    c.notes = f"{c.notes};degenerate_dense_copy" if c.notes else "degenerate_dense_copy"
 
         cands.sort(
             key=lambda c: (
                 0 if (c.existing_candidate_pngs or 0) > 0 and (c.existing_dense_pngs or 0) > 0 else 1,
                 0 if (c.existing_candidate_pngs or 0) >= expected_n else 1,
                 -(c.existing_candidate_pngs or 0),
-                _table1_distance(c, target),
+                _table1_distance(c, target, prefer_cfg=prefer_cfg),
             )
         )
         matched[cell] = cands[:top_k]
@@ -3129,6 +3304,7 @@ def score_candidate_configs(
     cache: EmbeddingCache,
     meta_index: BenchmarkMetadataIndex,
     limit_cases: int | None = None,
+    lpips_scorer: OfflineLPIPSScorer | None = None,
 ) -> list[ScoredGroup]:
     """Score a list of CandidateConfigs with the frozen CLIP encoder + paired bootstrap CI."""
     # First register any manifests referenced by configs
@@ -3190,6 +3366,7 @@ def score_candidate_configs(
                     "source_id": r.source_id or meta["source_id"] or r.case_tag,
                     "out_key": out_key,
                     "dense_key": dense_key,
+                    "dense_path": dp,
                     "in_key": in_key,
                     "text": text_val,
                     "text_role": "target_caption_image_alignment" if r.target_caption else meta["text_role"],
@@ -3204,6 +3381,7 @@ def score_candidate_configs(
 
     # Pass 1: score each config and retain per-source dense CLIP scores for paired delta CI
     dense_ref_scores: dict[tuple[str, str, str, str], dict[str, dict[str, float]]] = defaultdict(lambda: defaultdict(dict))
+    lpips_cache: dict[tuple[str, str], float] = {}
     results: list[ScoredGroup] = []
 
     for cfg, items in resolved_configs:
@@ -3250,6 +3428,20 @@ def score_candidate_configs(
             x["dense_clip_i"] = dense_self["preservation"]
             x["dense_clip_t"] = dense_self["text_alignment"]
             r_obj: CandidateRow = x["row"]
+            lpips_val = r_obj.lpips
+            if lpips_scorer is not None and lpips_val is None:
+                if cfg.method == "Dense":
+                    lpips_val = 0.0
+                else:
+                    lp_key = (x["out_key"], x["dense_key"])
+                    lpips_val = lpips_cache.get(lp_key)
+                    if lpips_val is None:
+                        lpips_val = lpips_scorer.score_pair_paths(
+                            r_obj.output_path,
+                            x["dense_path"],
+                            same_sha=(x["out_key"] == x["dense_key"]),
+                        )
+                        lpips_cache[lp_key] = lpips_val
             case_rows.append(
                 {
                     "model": cfg.model,
@@ -3264,7 +3456,7 @@ def score_candidate_configs(
                     "clip_t": scores["text_alignment"],
                     "dense_clip_i": dense_self["preservation"],
                     "dense_clip_t": dense_self["text_alignment"],
-                    "lpips": r_obj.lpips,
+                    "lpips": lpips_val,
                     "psnr": r_obj.psnr,
                     "ssim": r_obj.ssim,
                     "text": x["text"],
@@ -3355,6 +3547,8 @@ def render_markdown_report(
     matched_table1: dict[tuple[str, str, str], list[CandidateConfig]],
     scored_groups: list[ScoredGroup],
     elapsed_s: float,
+    show_table1_coverage: bool = True,
+    lpips_status: str | None = None,
 ) -> str:
     lines: list[str] = []
     mode_tag = "Discovery Audit" if discover_only else "Frozen CLIP Scoring Report"
@@ -3379,6 +3573,8 @@ def render_markdown_report(
     if scorer_identity:
         prov_rows.append(["runtime", f"device={scorer_identity['device']} dtype={scorer_identity['dtype']} attn={scorer_identity['attn_implementation']} tf32={scorer_identity['allow_tf32']}"])
         prov_rows.append(["processors", f"img={scorer_identity['processor_classes']['image']} txt={scorer_identity['processor_classes']['text']} torch={scorer_identity['versions'].get('torch')} transformers={scorer_identity['versions'].get('transformers')}"])
+    if lpips_status:
+        prov_rows.append(["LPIPS (AlexNet)", lpips_status])
     if parity_info:
         prov_rows.append([
             "CUDA vs CPU parity",
@@ -3390,66 +3586,69 @@ def render_markdown_report(
     lines.append(_md_table(["field", "value"], prov_rows))
 
     # 2. 48-Cell Disk Coverage Matrix
-    lines.append("\n## 2. Historical Paper Table 1 Disk Coverage (48 Cells)\n")
-    scored_lookup = {(g.model, g.benchmark, g.method, g.config_id): g for g in scored_groups}
-    cov_rows: list[list[str]] = []
-    counts_by_status: dict[str, int] = defaultdict(int)
+    if show_table1_coverage:
+        lines.append("\n## 2. Historical Paper Table 1 Disk Coverage (48 Cells)\n")
+        scored_lookup = {(g.model, g.benchmark, g.method, g.config_id, g.cfg_mode, g.run_dir): g for g in scored_groups}
+        cov_rows: list[list[str]] = []
+        counts_by_status: dict[str, int] = defaultdict(int)
 
-    for model in MODELS:
-        for bench in BENCHMARKS:
-            exp_n = BENCHMARK_EXPECTED_CASES[bench]
-            for method in METHODS:
-                cell = (model, bench, method)
-                target = TABLE1_TARGETS[cell]
-                cands = matched_table1.get(cell, [])
-                if not cands:
-                    counts_by_status["MISSING"] += 1
-                    cov_rows.append([
-                        model, bench, method, "MISSING", f"0/{exp_n}", "-", "-",
-                        _fmt_float(target["lpips"], 3), "-", "-",
-                    ])
-                    continue
-                best = cands[0]
-                sg = scored_lookup.get((model, bench, method, best.config_id))
-                n_png = best.existing_candidate_pngs or 0
-                n_dense = best.existing_dense_pngs or 0
-                if sg is not None and sg.n_pairs > 0:
-                    st = "SCORED"
-                elif n_png >= exp_n and (method == "Dense" or n_dense >= exp_n):
-                    st = "FOUND_PNGS"
-                elif n_png > 0:
-                    st = "PARTIAL_PNGS"
-                elif (best.reported_cases or 0) > 0:
-                    st = "CSV_ONLY_NO_PNGS"
-                else:
-                    st = "MISSING"
-                counts_by_status[st] += 1
-                try:
-                    rel_dir = str(best.run_dir.relative_to(data_root))
-                except ValueError:
-                    rel_dir = str(best.run_dir)
-                cov_rows.append([
-                    model,
-                    bench,
-                    method,
-                    st,
-                    f"{n_png}/{exp_n}",
-                    best.cfg_mode,
-                    best.config_id,
-                    _fmt_float(target["lpips"], 3),
-                    _fmt_float(best.mean_lpips, 3),
-                    rel_dir,
-                ])
+        for model in MODELS:
+            for bench in BENCHMARKS:
+                exp_n = BENCHMARK_EXPECTED_CASES[bench]
+                for method in METHODS:
+                    cell = (model, bench, method)
+                    target = TABLE1_TARGETS[cell]
+                    cands = matched_table1.get(cell, [])
+                    if not cands:
+                        counts_by_status["MISSING"] += 1
+                        cov_rows.append([
+                            model, bench, method, "MISSING", f"0/{exp_n}", "-", "-",
+                            _fmt_float(target["lpips"], 3), "-", "-",
+                        ])
+                        continue
+                    for cand_idx, cand in enumerate(cands):
+                        sg = scored_lookup.get((model, bench, method, cand.config_id, cand.cfg_mode, str(cand.run_dir)))
+                        n_png = cand.existing_candidate_pngs or 0
+                        n_dense = cand.existing_dense_pngs or 0
+                        if sg is not None and sg.n_pairs > 0:
+                            st = "SCORED"
+                        elif n_png >= exp_n and (method == "Dense" or n_dense >= exp_n):
+                            st = "FOUND_PNGS"
+                        elif n_png > 0:
+                            st = "PARTIAL_PNGS"
+                        elif (cand.reported_cases or 0) > 0:
+                            st = "CSV_ONLY_NO_PNGS"
+                        else:
+                            st = "MISSING"
+                        if cand_idx == 0:
+                            counts_by_status[st] += 1
+                        try:
+                            rel_dir = str(cand.run_dir.relative_to(data_root))
+                        except ValueError:
+                            rel_dir = str(cand.run_dir)
+                        cfg_label = cand.config_id if len(cands) == 1 else f"#{cand_idx + 1}: {cand.config_id}"
+                        cov_rows.append([
+                            model,
+                            bench,
+                            method,
+                            st,
+                            f"{n_png}/{exp_n}",
+                            cand.cfg_mode,
+                            cfg_label,
+                            _fmt_float(target["lpips"], 3),
+                            _fmt_float(sg.lpips if (sg is not None and cand.mean_lpips is None) else cand.mean_lpips, 3),
+                            rel_dir,
+                        ])
 
-    lines.append(
-        "Summary: "
-        + ", ".join(f"{k}={v}" for k, v in sorted(counts_by_status.items()))
-        + f" (discovered_run_dirs={len(discovered_dirs)})\n\n"
-    )
-    lines.append(_md_table(
-        ["Model", "Benchmark", "Method", "Status", "PNGs", "CFG", "Matched Config", "T1_LPIPS", "Run_LPIPS", "Run Dir"],
-        cov_rows,
-    ))
+        lines.append(
+            "Summary: "
+            + ", ".join(f"{k}={v}" for k, v in sorted(counts_by_status.items()))
+            + f" (discovered_run_dirs={len(discovered_dirs)})\n\n"
+        )
+        lines.append(_md_table(
+            ["Model", "Benchmark", "Method", "Status", "PNGs", "CFG", "Matched Config", "T1_LPIPS", "Run_LPIPS", "Run Dir"],
+            cov_rows,
+        ))
 
     # 3. Table 1 CLIP Results (if scored)
     table1_scored = [g for g in scored_groups if g.schema != "track_h_v5"]
@@ -3469,6 +3668,7 @@ def render_markdown_report(
                     t_rows.append([
                         g.method,
                         g.config_id,
+                        g.cfg_mode,
                         f"{g.n_pairs}" + (f" (in:{g.n_with_input})" if g.missing_input > 0 else ""),
                         _fmt_float(g.lpips, 3),
                         _fmt_float(g.psnr, 2),
@@ -3480,7 +3680,7 @@ def render_markdown_report(
                         trunc_pct,
                     ])
                 lines.append(_md_table(
-                    ["Method", "Config", "N", "LPIPS", "PSNR", "SSIM", "CLIP-D↑", "CLIP-I↑", "CLIP-T↑", "ΔCLIP-T vs Dense [95% CI]", "Trunc%"],
+                    ["Method", "Config", "CFG", "N", "LPIPS", "PSNR", "SSIM", "CLIP-D↑", "CLIP-I↑", "CLIP-T↑", "ΔCLIP-T vs Dense [95% CI]", "Trunc%"],
                     t_rows,
                 ))
 
@@ -3489,7 +3689,13 @@ def render_markdown_report(
     if th_scored:
         lines.append("\n## 4. Track H v5 / H8 Frozen CLIP Summary\n")
         th_rows: list[list[str]] = []
-        for g in sorted(th_scored, key=lambda x: (x.config_id)):
+
+        def _th_sort_key(x: ScoredGroup):
+            p = (x.config_id.split("|") + ["-"] * 5)[:5]
+            res_key = (0, int(p[1].lstrip("r"))) if p[1].lstrip("r").isdigit() else (1, p[1])
+            return (x.model, p[0], res_key, p[2], p[3], p[4])
+
+        for g in sorted(th_scored, key=_th_sort_key):
             parts = g.config_id.split("|")
             stage_s, res_s, split_s, k_s, arm_s = (parts + ["-"] * 5)[:5]
             trunc_pct = f"{(100.0 * g.truncated_texts / g.n_pairs):.1f}%" if g.n_pairs > 0 else "-"
@@ -3501,6 +3707,7 @@ def render_markdown_report(
                 k_s,
                 arm_s,
                 f"{g.n_pairs}",
+                _fmt_float(g.lpips, 3),
                 _fmt_float(g.clip_d["mean"] if g.clip_d else None, 4),
                 _fmt_float(g.clip_i["mean"] if g.clip_i else None, 4),
                 _fmt_float(g.clip_t["mean"] if g.clip_t else None, 4),
@@ -3508,11 +3715,11 @@ def render_markdown_report(
                 trunc_pct,
             ])
         lines.append(_md_table(
-            ["Model", "Stage", "Res", "Split", "k", "Arm", "N", "CLIP-D↑", "CLIP-I↑", "CLIP-T↑", "ΔCLIP-T [95% CI]", "Trunc%"],
+            ["Model", "Stage", "Res", "Split", "k", "Arm", "N", "LPIPS↓", "CLIP-D↑", "CLIP-I↑", "CLIP-T↑", "ΔCLIP-T [95% CI]", "Trunc%"],
             th_rows,
         ))
 
-    if discovered_dirs or all_configs:
+    if show_table1_coverage and (discovered_dirs or any(c.schema != "track_h_v5" for c in all_configs)):
         lines.append("\n## 5. Discovered Historical Run Directories\n")
         by_dir: dict[Path, list[CandidateConfig]] = defaultdict(list)
         for c in all_configs:
@@ -3578,10 +3785,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--cache-dir", type=Path, default=None, help="Optional persistent directory for content-SHA256 CLIP embeddings.")
     p.add_argument("--selection", choices=("table1", "all"), default=None, help="Score best matched Table 1 candidates ('table1') or all discovered configs ('all').")
     p.add_argument("--top-k-per-cell", type=int, default=1, help="Number of matched configs to keep per Table 1 cell.")
+    p.add_argument("--prefer-cfg", choices=("none", "cfg_on", "cfg_off"), default="none", help="Strongly prefer a specific CFG mode when ranking Table 1 candidates.")
+    p.add_argument("--cfg-filter", choices=("all", "cfg_on", "cfg_off"), default="all", help="Restrict historical Table 1 candidates to a specific CFG mode.")
     p.add_argument("--model-filter", default=None, help="Comma-separated canonical model names to include.")
     p.add_argument("--benchmark-filter", default=None, help="Comma-separated benchmarks to include (GEdit-Bench,KontextBench).")
     p.add_argument("--method-filter", default=None, help="Comma-separated methods to include.")
     p.add_argument("--config-filter", default=None, help="Substring filter for config_id.")
+    p.add_argument("--stage-filter", default=None, help="Comma-separated Track H stage filter (e.g. H1,H2,H3,H8).")
+    p.add_argument("--split-filter", default=None, help="Comma-separated Track H split filter (e.g. online_heldout).")
+    p.add_argument("--compute-lpips", action="store_true", help="Compute paired AlexNet LPIPS offline when summary LPIPS is missing.")
+    p.add_argument("--lpips-alex-weights", type=Path, default=None, help="Explicit local path to alexnet-owt-7be5be79.pth.")
     p.add_argument("--limit-cases", type=int, default=None, help="Limit cases per config (for quick smoke validation).")
     p.add_argument("--include-debug", action="store_true", help="Include debug/smoke/dryrun directories in discovery.")
     p.add_argument("--output-dir", type=Path, default=Path("./table1_clip_report"), help="Directory to save Markdown and JSON reports.")
@@ -3626,10 +3839,19 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
-    matched_table1 = match_table1_candidates(
-        [c for c in all_configs if c.schema != "track_h_v5"],
-        spec_entries=spec_entries,
-        top_k=args.top_k_per_cell,
+    show_table1_coverage = not (
+        args.data_root is None and not args.run_dir and not args.spec and bool(args.track_h_run)
+    )
+    matched_table1 = (
+        match_table1_candidates(
+            [c for c in all_configs if c.schema != "track_h_v5"],
+            spec_entries=spec_entries,
+            top_k=args.top_k_per_cell,
+            prefer_cfg=args.prefer_cfg,
+            cfg_filter=args.cfg_filter,
+        )
+        if show_table1_coverage
+        else {}
     )
 
     out_dir = args.output_dir.resolve()
@@ -3650,6 +3872,7 @@ def main(argv: list[str] | None = None) -> int:
             matched_table1=matched_table1,
             scored_groups=[],
             elapsed_s=time.monotonic() - t0,
+            show_table1_coverage=show_table1_coverage,
         )
         prefix = "table1_clip_discovery"
         (out_dir / f"{prefix}.md").write_text(md, encoding="utf-8")
@@ -3725,8 +3948,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.method_filter:
         allowed_a = {x.strip().lower() for x in args.method_filter.split(",") if x.strip()}
         to_score = [c for c in to_score if (c.method or "").lower() in allowed_a]
+    if args.cfg_filter != "all":
+        to_score = [c for c in to_score if c.schema == "track_h_v5" or c.cfg_mode == args.cfg_filter]
     if args.config_filter:
         to_score = [c for c in to_score if args.config_filter in c.config_id]
+    if args.stage_filter:
+        allowed_st = {x.strip().lower() for x in args.stage_filter.split(",") if x.strip()}
+        to_score = [
+            c for c in to_score
+            if c.schema != "track_h_v5" or c.config_id.split("|", 1)[0].lower() in allowed_st
+        ]
+    if args.split_filter:
+        allowed_sp = {x.strip().lower() for x in args.split_filter.split(",") if x.strip()}
+        to_score = [
+            c for c in to_score
+            if c.schema != "track_h_v5"
+            or (len(c.config_id.split("|")) >= 3 and c.config_id.split("|")[2].lower() in allowed_sp)
+        ]
 
     scorer = FrozenCLIPScorer(
         clip_spec,
@@ -3734,6 +3972,17 @@ def main(argv: list[str] | None = None) -> int:
         batch_size=args.batch_size,
         cpu_threads=args.cpu_threads,
     )
+    lpips_scorer: OfflineLPIPSScorer | None = None
+    lpips_status: str | None = None
+    if args.compute_lpips:
+        try:
+            lpips_scorer = OfflineLPIPSScorer(args.lpips_alex_weights, device=scorer.device)
+            lpips_status = f"OFFLINE_ALEX_READY ({lpips_scorer.alex_weights_path}, device={lpips_scorer.device})"
+        except Exception as exc:
+            lpips_scorer = None
+            lpips_status = f"UNAVAILABLE_OFFLINE ({exc})"
+            meta_index.warnings.append(f"LPIPS disabled offline: {exc}")
+
     cache = EmbeddingCache(args.cache_dir)
     scored_groups = score_candidate_configs(
         to_score,
@@ -3741,6 +3990,7 @@ def main(argv: list[str] | None = None) -> int:
         cache=cache,
         meta_index=meta_index,
         limit_cases=args.limit_cases,
+        lpips_scorer=lpips_scorer,
     )
 
     parity_info: dict[str, Any] | None = None
@@ -3789,11 +4039,14 @@ def main(argv: list[str] | None = None) -> int:
         matched_table1=matched_table1,
         scored_groups=scored_groups,
         elapsed_s=time.monotonic() - t0,
+        show_table1_coverage=show_table1_coverage,
+        lpips_status=lpips_status,
     )
 
     (out_dir / "table1_clip_summary.md").write_text(md, encoding="utf-8")
     json_payload = {
         "scorer_identity": scorer.identity,
+        "lpips_status": lpips_status,
         "clip_spec": clip_spec,
         "cuda_cpu_parity": parity_info,
         "cache_stats": cache_stats,
