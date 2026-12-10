@@ -35,6 +35,11 @@ from vllm_omni.diffusion.models.flux.acceleration import (
     gather_tokens,
     scatter_tokens_,
 )
+from vllm_omni.diffusion.models.flux.per_layer_topk import (
+    FluxPerLayerTopKState,
+    forward_per_layer_blocks,
+    resolve_perlayer_image_kv,
+)
 from vllm_omni.diffusion.models.flux.specialized_attention import resolve_specialized_kv
 from vllm_omni.diffusion.models.flux.specialized_layer import (
     adaptive_norm,
@@ -70,7 +75,7 @@ def _block_attention_kwargs(
     if joint_attention_kwargs is None:
         return None
     context = joint_attention_kwargs.get("_flux_acceleration_context")
-    if isinstance(context, FluxSparseAttentionContext):
+    if isinstance(context, (FluxSparseAttentionContext, FluxPerLayerTopKState)):
         context.set_layer(stream, layer_index)
         return joint_attention_kwargs
     if isinstance(context, FluxToCaState):
@@ -94,6 +99,16 @@ def _forward_rotary(model, txt_ids, img_ids, context, dtype):
         context.layer_kv_positions = view.positions
         context.layer_image_rotary = view.image
         return view.query
+    if isinstance(context, FluxPerLayerTopKState):
+        context.set_text_rows(txt_ids.shape[0], txt_ids.device)
+        full_ids = torch.cat((txt_ids, context.full_img_ids), dim=0)
+        context.full_rotary_emb = model.pos_embed(full_ids)
+        if context.kv_action == "store_full":
+            return context.full_rotary_emb
+        if context.needs_per_layer_residual_stream:
+            return None
+        ids = torch.cat((txt_ids, img_ids), dim=0)
+        return model.pos_embed(ids)
     ids = torch.cat((txt_ids, img_ids), dim=0)
     if is_torch_npu_available():
         cos, sin = model.pos_embed(ids.cpu())
@@ -374,6 +389,14 @@ class FluxAttention(torch.nn.Module):
                     encoder_hidden_states=encoder_hidden_states,
                     context=acceleration_context,
                 )
+            elif isinstance(acceleration_context, FluxPerLayerTopKState):
+                key, value = resolve_perlayer_image_kv(
+                    key,
+                    value,
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    context=acceleration_context,
+                )
 
             if encoder_hidden_states is not None:
                 query = torch.cat([encoder_query, query], dim=1)
@@ -395,6 +418,15 @@ class FluxAttention(torch.nn.Module):
             if not key_already_rotated:
                 key_cos, key_sin = acceleration_context.full_rotary_emb
                 key = rotate(key, key_cos.to(key.dtype), key_sin.to(key.dtype))
+        elif isinstance(acceleration_context, FluxPerLayerTopKState) and acceleration_context.kv_action == "update_active":
+            query_cos, query_sin = (
+                image_rotary_emb
+                if image_rotary_emb is not None
+                else acceleration_context.query_rotary(query.device)
+            )
+            query = rotate(query, query_cos.to(query.dtype), query_sin.to(query.dtype))
+            key_cos, key_sin = acceleration_context.full_rotary_emb
+            key = rotate(key, key_cos.to(key.dtype), key_sin.to(key.dtype))
         else:
             query, key = apply_rope_to_qk(self.rope, query, key, image_rotary_emb)  # [S, D/2]
 
@@ -1232,24 +1264,30 @@ class FluxTransformer2DModel(nn.Module):
         if getattr(acceleration_context, "freeze_text", False):
             image_rotary_emb = tuple(rows[..., text_rows:, :] for rows in image_rotary_emb)
 
-        for index_block, block in enumerate(self.transformer_blocks):
-            block_attention_kwargs = _block_attention_kwargs(
-                joint_attention_kwargs,
-                stream="dual",
-                layer_index=index_block,
-                global_layer_index=index_block,
+        if isinstance(acceleration_context, FluxPerLayerTopKState):
+            encoder_hidden_states, hidden_states = forward_per_layer_blocks(
+                self, hidden_states, encoder_hidden_states, temb, image_rotary_emb,
+                joint_attention_kwargs, acceleration_context,
             )
-            encoder_hidden_states, hidden_states = block(
-                hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
-                temb=temb,
-                image_rotary_emb=image_rotary_emb,
-                joint_attention_kwargs=block_attention_kwargs,
-            )
+        else:
+            for index_block, block in enumerate(self.transformer_blocks):
+                block_attention_kwargs = _block_attention_kwargs(
+                    joint_attention_kwargs,
+                    stream="dual",
+                    layer_index=index_block,
+                    global_layer_index=index_block,
+                )
+                encoder_hidden_states, hidden_states = block(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    temb=temb,
+                    image_rotary_emb=image_rotary_emb,
+                    joint_attention_kwargs=block_attention_kwargs,
+                )
 
-        encoder_hidden_states, hidden_states = _run_single_blocks(
-            self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
-        )
+            encoder_hidden_states, hidden_states = _run_single_blocks(
+                self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
+            )
 
         hidden_states = (
             adaptive_norm(
@@ -1404,24 +1442,30 @@ class FluxKontextTransformer2DModel(FluxTransformer2DModel):
             )
         image_rotary_emb = _forward_rotary(self, txt_ids, img_ids, acceleration_context, hidden_states.dtype)
 
-        for index_block, block in enumerate(self.transformer_blocks):
-            block_attention_kwargs = _block_attention_kwargs(
-                joint_attention_kwargs,
-                stream="dual",
-                layer_index=index_block,
-                global_layer_index=index_block,
+        if isinstance(acceleration_context, FluxPerLayerTopKState):
+            encoder_hidden_states, hidden_states = forward_per_layer_blocks(
+                self, hidden_states, encoder_hidden_states, temb, image_rotary_emb,
+                joint_attention_kwargs, acceleration_context,
             )
-            encoder_hidden_states, hidden_states = block(
-                hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
-                temb=temb,
-                image_rotary_emb=image_rotary_emb,
-                joint_attention_kwargs=block_attention_kwargs,
-            )
+        else:
+            for index_block, block in enumerate(self.transformer_blocks):
+                block_attention_kwargs = _block_attention_kwargs(
+                    joint_attention_kwargs,
+                    stream="dual",
+                    layer_index=index_block,
+                    global_layer_index=index_block,
+                )
+                encoder_hidden_states, hidden_states = block(
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    temb=temb,
+                    image_rotary_emb=image_rotary_emb,
+                    joint_attention_kwargs=block_attention_kwargs,
+                )
 
-        encoder_hidden_states, hidden_states = _run_single_blocks(
-            self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
-        )
+            encoder_hidden_states, hidden_states = _run_single_blocks(
+                self, hidden_states, encoder_hidden_states, temb, image_rotary_emb, joint_attention_kwargs
+            )
         hidden_states = (
             adaptive_norm(
                 self.norm_out,

@@ -46,6 +46,19 @@ WORKLOAD_PRIORITY = {
     "H9-flux-pareto-1024": 36,
     "H9-selector-late-768": 37,
     "H9-flux-pareto-768": 38,
+    "H10-fixed48-qwen-1024": 39,
+    "H10-fixed48-flux-1024": 40,
+    "H10-fixed48-longcat-1024": 41,
+    "H10-fixed48-qwen-768": 42,
+    "H10-fixed48-flux-768": 43,
+    "H10-controller-route-768": 44,
+    "H10-controller-step-768": 45,
+    "H10-perlayer-768": 46,
+    "H10-regret-grid-qwen-1024": 47,
+    "H10-regret-grid-flux-1024": 48,
+    "H10-regret-grid-longcat-1024": 49,
+    "H10-regret-grid-qwen-768": 50,
+    "H10-regret-grid-flux-768": 51,
 }
 
 

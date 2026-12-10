@@ -38,7 +38,16 @@ class BudgetDecision:
 class TensorBudgetController:
     """Choose one action from each pre-update latent and two used velocities."""
 
-    def __init__(self, sigmas, *, profile_budgets=None, budget_scale=1.0, max_consecutive_reuse=None):
+    def __init__(
+        self,
+        sigmas,
+        *,
+        profile_budgets=None,
+        budget_scale=1.0,
+        max_consecutive_reuse=None,
+        fixed_reuse_steps=None,
+        disable_refresh=False,
+    ):
         scale = float(budget_scale)
         if isinstance(budget_scale, bool) or not math.isfinite(scale) or scale < 0.0:
             raise ValueError("budget_scale must be finite and nonnegative")
@@ -68,6 +77,17 @@ class TensorBudgetController:
         self.budget_scale = scale
         self.max_consecutive_reuse = max_consecutive_reuse
         self.consecutive_reuse = 0
+        if fixed_reuse_steps is not None:
+            steps_list = [int(step_idx) for step_idx in fixed_reuse_steps]
+            if any(
+                isinstance(step_idx, bool) or not 8 <= step_idx < 28
+                for step_idx in fixed_reuse_steps
+            ):
+                raise ValueError("fixed_reuse_steps entries must be integers in [8, 28)")
+            self.fixed_reuse_steps: frozenset[int] | None = frozenset(steps_list)
+        else:
+            self.fixed_reuse_steps = None
+        self.disable_refresh = bool(disable_refresh)
         self._custom_budgets = (profile_budgets is not None) or (scale != 1.0)
         self.initial_budget = self.balance = 0.0
         self.next_step = 0
@@ -104,7 +124,7 @@ class TensorBudgetController:
         if type(step) is not int or step != self.next_step or not 0 <= step < 28:
             raise ValueError("controller requires exactly consecutive steps 0..27")
         if dense is None:
-            dense = step < 8 or step == 23
+            dense = step < 8 if self.disable_refresh else (step < 8 or step == 23)
         if not dense and self.profile is None:
             raise ValueError("paper budget requires a routed profile before sparse execution")
         before = self.balance
@@ -112,6 +132,14 @@ class TensorBudgetController:
             action, score = "dense", 0.0
             reason = "warmup" if self.profile is None else "refresh23" if step == 23 else "refresh"
             self.consecutive_reuse = 0
+        elif self.fixed_reuse_steps is not None:
+            score = self.score(step, latent, history) if score is None else score
+            if step in self.fixed_reuse_steps:
+                action, reason = "reuse", "fixed_reuse_schedule"
+                self.consecutive_reuse += 1
+            else:
+                action, reason = "sparse", "fixed_sparse_schedule"
+                self.consecutive_reuse = 0
         else:
             score = self.score(step, latent, history) if score is None else score
             if self.max_consecutive_reuse is not None and self.consecutive_reuse >= self.max_consecutive_reuse:
@@ -148,8 +176,17 @@ class TensorBudgetController:
             "steps": [asdict(row) for row in self.steps],
             "action_counts": {action: sum(row.action == action for row in self.steps) for action in ("dense", "sparse", "reuse")},
         }
-        if self._custom_budgets or self.max_consecutive_reuse is not None:
+        if (
+            self._custom_budgets
+            or self.max_consecutive_reuse is not None
+            or self.fixed_reuse_steps is not None
+            or self.disable_refresh
+        ):
             body["budget_scale"] = self.budget_scale
             body["max_consecutive_reuse"] = self.max_consecutive_reuse
+            body["fixed_reuse_steps"] = (
+                sorted(self.fixed_reuse_steps) if self.fixed_reuse_steps is not None else None
+            )
+            body["disable_refresh"] = self.disable_refresh
         body["sha256"] = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         return body

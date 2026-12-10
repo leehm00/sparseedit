@@ -2950,28 +2950,31 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
         return "FLUX.1 Kontext Dev"
     if st == "H3":
         return "LongCat-Image-Edit"
-    if st in ("H6", "H8", "H9"):
+    if st in ("H6", "H8", "H9", "H10"):
         png_rel = str(row.get("png") or "").lower()
+        shard_hint = str(row.get("_shard") or "").lower()
         spl_l = str(row.get("split") or "").lower()
         arm_l = str(row.get("arm") or "").lower()
         if (
             "longcat" in png_rel
+            or "longcat" in shard_hint
             or "longcat" in spl_l
             or "warm_longcat" in spl_l
+            or spl_l in ("fixed_heldout", "regret_speed6")
             or arm_l in ("sparse_graph", "sparse_graph_sidestream", "sparse_graph_cold", "sparse_graph_hot")
-            or (arm_l == "ready" and ("longcat" in png_rel or "longcat" in spl_l))
+            or (arm_l == "ready" and ("longcat" in png_rel or "longcat" in shard_hint or "longcat" in spl_l))
             or (arm_l.startswith("online_kb_b") and not arm_l.endswith("_masked") and "qwen" not in png_rel)
         ):
             return "LongCat-Image-Edit"
         if (
             "qwen" in png_rel
+            or "qwen" in shard_hint
             or "qwen" in spl_l
             or "trajectory" in spl_l
             or spl_l == "h6_trajectory"
             or arm_l.endswith("_masked")
+            or arm_l.startswith(("masked_joint_cfg_b2", "varlen_joint_cfg_b2"))
             or arm_l in (
-                "masked_joint_cfg_b2",
-                "varlen_joint_cfg_b2",
                 "cond_persist_b1",
                 "online_kb_masked",
                 "online_kb",
@@ -3004,7 +3007,7 @@ def _parse_schema_d_track_h(
 ) -> list[CandidateConfig]:
     """Parse Track H v5 / H8 / H9 runs (H1, H2, H3, H6, H7, H8, H9) into CandidateConfigs."""
     stage_requests: list[tuple[str, Path, list[dict[str, Any]]]] = []
-    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9"):
+    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10"):
         stage_dir = run_dir / stage
         if not stage_dir.is_dir():
             continue
@@ -3022,6 +3025,7 @@ def _parse_schema_d_track_h(
                 for r in rows:
                     copied = dict(r)
                     copied["_base_dir"] = sdir
+                    copied["_shard"] = sdir.name
                     stage_requests.append((stage, sdir, [copied]))
     if not stage_requests:
         return []
@@ -3940,11 +3944,16 @@ def render_markdown_report(
     # 4. Track H v5 / H8 (/ H9) CLIP Summary (if --track-h-run provided)
     th_scored = [g for g in scored_groups if g.schema == "track_h_v5"]
     if th_scored:
+        has_h10 = any(g.config_id.startswith("H10|") for g in th_scored)
         has_h9 = any(g.config_id.startswith("H9|") for g in th_scored)
         sec4_title = (
-            "## 4. Track H v5 / H8 / H9 Frozen CLIP Summary"
-            if has_h9
-            else "## 4. Track H v5 / H8 Frozen CLIP Summary"
+            "## 4. Track H v5 / H8 / H9 / H10 Frozen CLIP Summary"
+            if has_h10
+            else (
+                "## 4. Track H v5 / H8 / H9 Frozen CLIP Summary"
+                if has_h9
+                else "## 4. Track H v5 / H8 Frozen CLIP Summary"
+            )
         )
         lines.append(f"\n{sec4_title}\n")
         th_rows: list[list[str]] = []
@@ -4108,8 +4117,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--spec", type=Path, default=None, help="Optional JSON mapping specific (model, benchmark, method) cells to run_dir/config_id.")
     p.add_argument("--gedit-dataset", type=Path, default=Path("/data7/homie/datasets/GEdit-Bench"), help="Offline GEdit-Bench Arrow directory.")
     p.add_argument("--kontext-dataset", type=Path, default=Path("/data7/homie/datasets/kontext-bench"), help="Offline KontextBench directory.")
-    p.add_argument("--track-h-run", type=Path, action="append", default=[], help="Optional Track H v5 / H8 run directory to score with frozen CLIP.")
-    p.add_argument("--track-h-ref-run", type=Path, default=None, help="Optional Track H v5 reference run directory for H8 Dense pairing.")
+    p.add_argument("--track-h-run", type=Path, action="append", default=[], help="Optional Track H v5 / H8 / H9 / H10 run directory to score with frozen CLIP.")
+    p.add_argument("--track-h-ref-run", type=Path, default=None, help="Optional Track H v5 reference run directory for H8/H9/H10 Dense pairing.")
+    p.add_argument("--dense-ref-dir", type=Path, default=None, help="Alias for --track-h-ref-run.")
     p.add_argument("--assets-dir", type=Path, default=REPO_ROOT / "assets", help="Track H assets directory (for Track H input images).")
     p.add_argument("--clip-model", type=Path, default=None, help="Explicit local directory of openai/clip-vit-base-patch32.")
     p.add_argument("--device", default="auto", help="CLIP inference device: auto, cuda, cuda:N, or cpu.")
@@ -4188,11 +4198,12 @@ def main(argv: list[str] | None = None) -> int:
                         seen_disc.add(rc)
                         discovered_dirs.append(rc)
     all_configs = parse_all_configs(discovered_dirs)
+    effective_ref_dir = args.dense_ref_dir or args.track_h_ref_run
     for th_run in args.track_h_run:
         all_configs.extend(
             _parse_schema_d_track_h(
                 th_run.resolve(),
-                ref_run_dir=args.track_h_ref_run.resolve() if args.track_h_ref_run else None,
+                ref_run_dir=effective_ref_dir.resolve() if effective_ref_dir else None,
                 assets_dir=args.assets_dir.resolve(),
                 gedit_dataset=args.gedit_dataset,
             )

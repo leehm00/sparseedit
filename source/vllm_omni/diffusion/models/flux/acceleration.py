@@ -32,6 +32,7 @@ FluxAccelerationMethod = Literal[
     "regione",
     "spotedit",
     "sparseedit",
+    "sparseedit_perlayer",
 ]
 FluxSparseMethod = Literal["ras", "regione", "spotedit", "sparseedit"]
 FluxSparseKVAction = Literal["none", "store_full", "update_active"]
@@ -191,6 +192,7 @@ class FluxKontextAccelerationConfig:
     sparseedit_paper_constant_weight: float = 0.0
     sparseedit_paper_random_seed: int = 110
     sparseedit_late_random_start_step: int = 18
+    sparseedit_per_layer_mode: str = "layer_shared"
     sparseedit_avd_enabled: bool = False
     sparseedit_avd_cache_threshold: float = 0.010
     sparseedit_avd_max_reuse: int = 1
@@ -258,6 +260,7 @@ class FluxKontextAccelerationConfig:
             "regione",
             "spotedit",
             "sparseedit",
+            "sparseedit_perlayer",
         }
         if self.method not in supported:
             raise ValueError(f"unsupported FLUX acceleration method: {self.method}")
@@ -272,6 +275,23 @@ class FluxKontextAccelerationConfig:
                 raise ValueError("full-execution override is a RegionE admission control")
         if self.num_inference_steps <= 0:
             raise ValueError("num_inference_steps must be positive")
+        if self.method == "sparseedit_perlayer":
+            if self.num_inference_steps != 28:
+                raise ValueError("FLUX per-layer Top-K ablation requires 28 steps")
+            if not math.isfinite(self.sparseedit_ratio) or not 0 < self.sparseedit_ratio <= 1:
+                raise ValueError("sparseedit_ratio must be in (0, 1]")
+            if not 1 <= self.sparseedit_warmup_steps < self.num_inference_steps:
+                raise ValueError("sparseedit_warmup_steps must be within the denoising schedule")
+            if self.sparseedit_refresh_interval < 0:
+                raise ValueError("sparseedit_refresh_interval must be non-negative")
+            if self.sparseedit_per_layer_mode not in {
+                "layer_shared",
+                "per_layer_raw",
+                "per_layer_annealed",
+            }:
+                raise ValueError(
+                    "sparseedit_per_layer_mode must be 'layer_shared', 'per_layer_raw', or 'per_layer_annealed'"
+                )
         if self.method == "sparseedit":
             if self.num_inference_steps != 28:
                 raise ValueError("FLUX SparseEdit routing protocol requires 28 steps")
@@ -906,6 +926,9 @@ class FluxKontextAccelerationConfig:
             sparseedit_late_random_start_step=int(
                 resolved("sparseedit_late_random_start_step", 18)
             ),
+            sparseedit_per_layer_mode=str(
+                resolved("sparseedit_per_layer_mode", "layer_shared")
+            ),
             sparseedit_avd_enabled=bool(resolved("sparseedit_avd_enabled", False)),
             sparseedit_avd_cache_threshold=float(
                 resolved("sparseedit_avd_cache_threshold", 0.010)
@@ -1008,6 +1031,7 @@ class FluxKontextAccelerationConfig:
             "regione",
             "spotedit",
             "sparseedit",
+            "sparseedit_perlayer",
             "ras_cfg_compose",
             "regione_cfg_isolated",
         }
@@ -1029,6 +1053,8 @@ class FluxKontextAccelerationConfig:
             prefix = "ras_" if self.method == "ras_cfg_compose" else "regione_"
             metadata["cfg_ports_version"] = self.cfg_ports_version
             metadata["cfg_ports_full_execution"] = self.cfg_ports_full_execution
+        elif self.method == "sparseedit_perlayer":
+            prefix = "sparseedit_"
         for name, value in self.__dict__.items():
             if name.startswith(prefix):
                 metadata[name] = list(value) if isinstance(value, tuple) else value

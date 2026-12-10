@@ -706,7 +706,7 @@ def _summarize_h5(run_dir: Path) -> tuple[dict, str]:
     lines = [
         "## 7. H5 Nsight Compute (Optional)",
         "",
-        f"- status: `{comp.get('status')}` | arms: `{comp.get('arms')}`",
+        f"- status: `{comp.get('status')}` | fallback: `{comp.get('fallback_mode') or 'none'}` | arms: `{comp.get('arms')}`",
     ]
     parsed: dict[str, dict[str, float]] = {}
     kernel_counts: dict[str, int] = {}
@@ -763,7 +763,40 @@ def _summarize_h5(run_dir: Path) -> tuple[dict, str]:
         ))
         m_rows = [[arm, metric, _fmt_num(val, 2)] for arm, metrics in parsed.items() for metric, val in sorted(metrics.items())]
         lines.append("\n### 7.2 Raw Aggregated Counters\n" + _md_table(["arm", "metric", "value"], m_rows))
-    return {"completion": comp, "parsed_metrics": parsed, "kernel_counts": kernel_counts}, "\n".join(lines) + "\n"
+    fallback_path = run_dir / "H5" / "torch_profiler_fallback.json"
+    fallback_data: dict[str, Any] = {}
+    if fallback_path.is_file():
+        fallback_data = _read_json(fallback_path)
+        profiles = fallback_data.get("profiles") or {}
+        fb_rows: list[list[str]] = []
+        for target_name in sorted(profiles):
+            prof = profiles[target_name] or {}
+            cuda_ms = prof.get("cuda_time_total_ms")
+            if cuda_ms is None and prof.get("cuda_time_total_us") is not None:
+                cuda_ms = float(prof["cuda_time_total_us"]) / 1000.0
+            cpu_ms = prof.get("cpu_time_total_ms")
+            if cpu_ms is None and prof.get("cpu_time_total_us") is not None:
+                cpu_ms = float(prof["cpu_time_total_us"]) / 1000.0
+            ops = prof.get("top_ops") or prof.get("top_cuda_ops") or prof.get("operators") or []
+            top_names = ", ".join(str(op.get("name") or op.get("key") or "") for op in ops[:3] if op) or "-"
+            fb_rows.append([
+                target_name,
+                _fmt_num(cuda_ms, 2),
+                _fmt_num(cpu_ms, 2),
+                str(len(ops) if isinstance(ops, list) else "-"),
+                top_names,
+            ])
+        if fb_rows:
+            lines.append("\n### 7.3 Step-10 torch.profiler Fallback Rollup\n" + _md_table(
+                ["target", "cuda_ms", "cpu_ms", "ops", "top_operators"],
+                fb_rows,
+            ))
+    return {
+        "completion": comp,
+        "parsed_metrics": parsed,
+        "kernel_counts": kernel_counts,
+        "torch_profiler_fallback": fallback_data,
+    }, "\n".join(lines) + "\n"
 
 
 KNOWN_TASK_TYPES = (
@@ -1363,6 +1396,42 @@ def _summarize_h8(
     return out_data, "\n".join(lines) + "\n"
 
 
+def _sharded_model_tag(row: dict) -> str:
+    """Infer canonical lower-case model tag ('flux', 'qwen', 'longcat') for sharded H9/H10 rows."""
+    arm = str(row.get("arm") or "").lower()
+    png = str(row.get("png") or "").lower()
+    spl = str(row.get("split") or "").lower()
+    if (
+        "longcat" in png
+        or "longcat" in spl
+        or "warm_longcat" in spl
+        or spl in ("fixed_heldout", "regret_speed6")
+        or arm in ("sparse_graph_cold", "sparse_graph_hot", "sparse_graph", "sparse_graph_sidestream")
+        or (arm == "ready" and ("longcat" in png or "longcat" in spl))
+        or (arm.startswith("online_kb_b") and not arm.endswith("_masked") and "qwen" not in png)
+    ):
+        return "longcat"
+    if (
+        "qwen" in png
+        or "qwen" in spl
+        or "trajectory" in spl
+        or arm.endswith("_masked")
+        or arm.startswith(("masked_joint_cfg_b2", "varlen_joint_cfg_b2"))
+        or arm in (
+            "cond_persist_b1",
+            "ready",
+            "masked_eager",
+            "masked_graph",
+            "forced_masked_eager",
+            "forced_masked_graph",
+            "b1_eager",
+            "serial_graph",
+        )
+    ):
+        return "qwen"
+    return "flux"
+
+
 def _summarize_h9(
     run_dir: Path,
     ref_h1_rows: list[dict],
@@ -1388,35 +1457,7 @@ def _summarize_h9(
     out_data: dict[str, Any] = {}
     strat_entries: list[tuple[str, list[dict], dict, dict]] = []
 
-    def _model_tag(row: dict) -> str:
-        arm = str(row.get("arm") or "").lower()
-        png = str(row.get("png") or "").lower()
-        spl = str(row.get("split") or "").lower()
-        if (
-            "longcat" in png
-            or "warm_longcat" in spl
-            or arm in ("sparse_graph_cold", "sparse_graph_hot", "sparse_graph", "sparse_graph_sidestream")
-            or (arm == "ready" and ("longcat" in png or "longcat" in spl))
-            or (arm.startswith("online_kb_b") and not arm.endswith("_masked") and "qwen" not in png)
-        ):
-            return "longcat"
-        if (
-            "qwen" in png
-            or "qwen" in spl
-            or "trajectory" in spl
-            or arm.endswith("_masked")
-            or arm in (
-                "masked_joint_cfg_b2",
-                "masked_eager",
-                "masked_graph",
-                "forced_masked_eager",
-                "forced_masked_graph",
-                "b1_eager",
-                "serial_graph",
-            )
-        ):
-            return "qwen"
-        return "flux"
+    _model_tag = _sharded_model_tag
 
     def _dedup_rows(items: list[dict]) -> list[dict]:
         seen: set[tuple] = set()
@@ -1684,6 +1725,96 @@ def _summarize_h9(
     return out_data, "\n".join(lines) + "\n"
 
 
+def _summarize_h10(
+    run_dir: Path,
+    ref_h1_rows: list[dict],
+    ref_h2_rows: list[dict],
+    ref_h3_rows: list[dict],
+    *,
+    enable_psnr: bool,
+) -> tuple[dict, str]:
+    """Summarize Section 10: H10 N=48 unified attribution, D1 per-layer, D2 controller & D3 regret."""
+    rows = _load_stage_rows(run_dir, "H10")
+    if not rows:
+        return {}, ""
+
+    lines = ["## 10. H10 Unified H20 Attribution, D1 Per-Layer, D2 Controller & D3 Selection Regret\n"]
+    out_data: dict[str, Any] = {}
+
+    equiv_files = _find_json_files(run_dir, "H10", "equivalence_summary.json")
+    if equiv_files:
+        eq_rows: list[list[str]] = []
+        for sname, payload in equiv_files:
+            ref_arm = str(payload.get("reference_arm", "direct"))
+            for arm, stats in sorted((payload.get("arms") or {}).items()):
+                eq_rows.append([
+                    sname, ref_arm, arm,
+                    f"{stats.get('matched', 0)}/{stats.get('total', 0)}",
+                    "PASS" if stats.get("all_exact") else "FAIL",
+                ])
+        if eq_rows:
+            lines.append("### 10.1 Layer 1 Byte-Exact Equivalence\n" + _md_table(
+                ["shard", "ref_arm", "arm", "exact_png", "status"], eq_rows
+            ))
+            out_data["H10_equivalence"] = equiv_files
+
+    perlayer_files = _find_json_files(run_dir, "H10", "perlayer_summary.json")
+    if perlayer_files:
+        pl_rows: list[list[str]] = []
+        for _sname, payload in perlayer_files:
+            for arm, stats in sorted((payload.get("arms") or {}).items()):
+                pl_rows.append([
+                    arm,
+                    str(stats.get("n", 0)),
+                    _fmt_num(stats.get("median_wall_ms"), 1),
+                    _fmt_num(stats.get("median_sparse_step_ms"), 1),
+                    _fmt_num(stats.get("mean_layer_to_layer_jaccard"), 3),
+                    _fmt_num(stats.get("mean_step_to_step_jaccard"), 3),
+                ])
+        if pl_rows:
+            lines.append("### 10.2 D1 Per-Layer vs Layer-Shared Top-K\n" + _md_table(
+                ["arm", "n", "med_wall_ms", "med_sparse_ms", "layer_jaccard", "step_jaccard"], pl_rows
+            ))
+            out_data["H10_perlayer"] = perlayer_files
+
+    regret_files = _find_json_files(run_dir, "H10", "regret_grid.json")
+    if regret_files:
+        rg_rows: list[list[str]] = []
+        for sname, payload in regret_files:
+            for cell_row in payload.get("cells") or []:
+                rg_rows.append([
+                    sname,
+                    f"{cell_row.get('budget_pct', '-')}%",
+                    str(cell_row.get("arm", "-")),
+                    str(cell_row.get("n_warm", cell_row.get("n_requests", 0))),
+                    _fmt_num(cell_row.get("median_wall_ms"), 1),
+                    _fmt_num(cell_row.get("median_sparse_step_ms"), 1),
+                    _fmt_num(cell_row.get("mean_capture_ms"), 1),
+                ])
+        if rg_rows:
+            lines.append("### 10.3 D3 Selection Regret Measured Grid\n" + _md_table(
+                ["shard", "budget", "arm", "n_warm", "med_wall_ms", "med_sparse_ms", "capture_ms"], rg_rows
+            ))
+            out_data["H10_regret_grid"] = regret_files
+
+    qwen_ex, qwen_fb = _build_dense_lookups(ref_h1_rows, ref_arms=("dense",))
+    flux_ex, flux_fb = _build_dense_lookups(ref_h2_rows, ref_arms=("dense",))
+    longcat_ex, longcat_fb = _build_dense_lookups(ref_h3_rows, ref_arms=("dense",))
+    for model_tag, ex_ref, fb_ref in (
+        ("qwen", qwen_ex, qwen_fb),
+        ("flux", flux_ex, flux_fb),
+        ("longcat", longcat_ex, longcat_fb),
+    ):
+        m_rows = [r for r in rows if _sharded_model_tag(r) == model_tag]
+        if not m_rows:
+            continue
+        m_sum = _summarize_request_groups(m_rows, ref_lookup_exact=ex_ref, ref_lookup_fallback=fb_ref, enable_psnr=enable_psnr)
+        lines.append(f"### 10.4 H10 {model_tag.upper()} Request Summary\n" + _render_request_table(m_rows, m_sum, ref_label="dense"))
+        out_data[f"H10_{model_tag}_requests"] = m_sum
+
+    return out_data, "\n".join(lines) + "\n"
+
+
 def summarize_run(
     run_dir: Path,
     *,
@@ -1751,6 +1882,13 @@ def summarize_run(
         h8_rows_cache + ref_h8,
         enable_psnr=enable_psnr,
     )
+    h10_data, h10_md = _summarize_h10(
+        run_dir,
+        h1_rows_cache + ref_h1,
+        h2_rows_cache + ref_h2,
+        h3_rows_cache + ref_h3,
+        enable_psnr=enable_psnr,
+    )
 
     # Also emit per-task-type stratification for H1/H2/H3 online_heldout if present in main run
     main_strat_entries = []
@@ -1762,7 +1900,7 @@ def summarize_run(
     main_strat_md = ""
     if main_strat_entries:
         main_strat_data, main_strat_table = _summarize_task_stratification(main_strat_entries, enable_psnr=enable_psnr)
-        strat_sec_num = 10 if h9_md else 9
+        strat_sec_num = 11 if h10_md else (10 if h9_md else 9)
         main_strat_md = f"## {strat_sec_num}. Per-Task-Type Stratified Held-Out Summary (GEdit-Bench 11 Categories)\n\n" + main_strat_table
 
     sections = [
@@ -1780,6 +1918,8 @@ def summarize_run(
         sections.append(h8_md)
     if h9_md:
         sections.append(h9_md)
+    if h10_md:
+        sections.append(h10_md)
     if main_strat_md:
         sections.append(main_strat_md)
 
@@ -1797,6 +1937,7 @@ def summarize_run(
         "H5": h5_data,
         "H8": h8_data,
         "H9": h9_data,
+        "H10": h10_data,
         "task_stratification": main_strat_data,
     }
     return md, payload

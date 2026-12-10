@@ -85,6 +85,22 @@ STAGES = {
                {"key": "selector-late-768", "model": "flux", "resolution": 768},
                {"key": "longcat-warm-1024", "model": "longcat", "resolution": 1024},
            ]},
+    "H10": {"models": ["qwen", "flux", "longcat"], "resolutions": [768, 1024],
+            "shards": [
+                {"key": "fixed48-flux-768", "model": "flux", "resolution": 768},
+                {"key": "fixed48-flux-1024", "model": "flux", "resolution": 1024},
+                {"key": "fixed48-qwen-768", "model": "qwen", "resolution": 768},
+                {"key": "fixed48-qwen-1024", "model": "qwen", "resolution": 1024},
+                {"key": "fixed48-longcat-1024", "model": "longcat", "resolution": 1024},
+                {"key": "perlayer-768", "model": "flux", "resolution": 768},
+                {"key": "controller-route-768", "model": "flux", "resolution": 768},
+                {"key": "controller-step-768", "model": "flux", "resolution": 768},
+                {"key": "regret-grid-flux-768", "model": "flux", "resolution": 768},
+                {"key": "regret-grid-flux-1024", "model": "flux", "resolution": 1024},
+                {"key": "regret-grid-qwen-768", "model": "qwen", "resolution": 768},
+                {"key": "regret-grid-qwen-1024", "model": "qwen", "resolution": 1024},
+                {"key": "regret-grid-longcat-1024", "model": "longcat", "resolution": 1024},
+            ]},
 }
 DEFAULT_MODELS = {
     "qwen": "/data7/homie/models/Qwen-Image-Edit",
@@ -278,15 +294,63 @@ def run(args, stages, plan, assets):
                 begin = perf_counter()
                 log_path = out / f"{stage}.log"
                 print(f"[track_h] START {stage}", flush=True)
+                if args.shards and "shards" in plan["stages"][stage]:
+                    from gpu_pool import collect_shards
+
+                    shard_jobs = []
+                    exit_code = 0
+                    with log_path.open("x") as log:
+                        for entry in plan["stages"][stage]["shards"]:
+                            shard_dir = out / stage / "shards" / entry["key"]
+                            cmd = [
+                                sys.executable, "-u", str(HERE / "run_stage.py"), stage,
+                                "--output", str(out), "--mode", args.run_mode,
+                                "--shard", entry["key"],
+                                "--resolution", str(entry["resolution"]),
+                                "--stage-dir", str(shard_dir),
+                                "--model", str(Path(plan["model_paths"][entry["model"]]).resolve()),
+                            ]
+                            res = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
+                            comp_path = shard_dir / "completion.json"
+                            comp_data = json.loads(comp_path.read_text()) if comp_path.is_file() else {}
+                            shard_jobs.append({
+                                "name": f"{stage}-{entry['key']}",
+                                "stage": stage,
+                                "resolution": entry["resolution"],
+                                "shard_key": entry["key"],
+                                "model": entry["model"],
+                                "gpu_uuid": device["uuid"],
+                                "status": comp_data.get("status", "FAILED") if res.returncode == 0 else "FAILED",
+                            })
+                            if res.returncode != 0:
+                                exit_code = res.returncode
+                    collected = collect_shards(out, stage, plan["stages"][stage], shard_jobs)
+                    path = out / stage / "completion.json"
+                    data = json.loads(path.read_text()) if path.is_file() else {}
+                    status = collected["status"]
+                    wall_seconds = perf_counter() - begin
+                    print(f"[track_h] DONE  {stage} -> {status} ({wall_seconds:.1f}s)", flush=True)
+                    stage_entry = {
+                        "status": status, "exit_code": exit_code,
+                        "wall_seconds": wall_seconds, "completion_sha256": collected["completion_sha256"],
+                        "shards": collected["shards"],
+                    }
+                    if status != "PASS" or exit_code != 0:
+                        excerpt, summary = _failure_excerpt(log_path, data)
+                        if summary:
+                            stage_entry["error_summary"] = summary
+                        _print_failure("track_h", stage, status, exit_code, log_path, excerpt)
+                    receipt["stages"][stage] = stage_entry
+                    continue
                 with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
-                    if stage in ("H6", "H8", "H9"):
+                    if stage in ("H6", "H8", "H9", "H10"):
                         cmd.extend((
                             "--qwen-model", str(Path(plan["model_paths"]["qwen"]).resolve()),
                             "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),
                         ))
-                        if stage in ("H8", "H9"):
+                        if stage in ("H8", "H9", "H10"):
                             cmd.extend(("--longcat-model", str(Path(plan["model_paths"]["longcat"]).resolve())))
                     elif stage != "H4":
                         model = plan["stages"][stage]["model"]
@@ -553,6 +617,39 @@ def run_pool_session(args, stages, plan, assets, gpu_indices):
     return 0 if receipt["status"] == "PASS" else 1
 
 
+def filter_stage_shards(stages, requested_shards):
+    """Filter sharded stage scopes by requested shard keys (`key` or `STAGE:key`)."""
+    if not requested_shards:
+        return stages, {stage: STAGES[stage] for stage in stages}
+    selected_stages = {}
+    matched = set()
+    for stage in stages:
+        spec = STAGES[stage]
+        if "shards" not in spec:
+            selected_stages[stage] = spec
+            continue
+        filtered = []
+        for entry in spec["shards"]:
+            qualified = f"{stage}:{entry['key']}"
+            if entry["key"] in requested_shards or qualified in requested_shards:
+                filtered.append(entry)
+                if entry["key"] in requested_shards:
+                    matched.add(entry["key"])
+                if qualified in requested_shards:
+                    matched.add(qualified)
+        if filtered:
+            selected_stages[stage] = {
+                **spec,
+                "models": [m for m in spec["models"] if any(e["model"] == m for e in filtered)],
+                "resolutions": sorted({e["resolution"] for e in filtered}),
+                "shards": filtered,
+            }
+    unknown = [token for token in requested_shards if token not in matched]
+    if unknown:
+        raise ValueError(f"unknown or unselected shard(s): {', '.join(unknown)}")
+    return [stage for stage in stages if stage in selected_stages], selected_stages
+
+
 def main(argv=None):
     from gpu_pool import workloads
     from h20 import patch_multiprocess_resource_tracker
@@ -573,6 +670,10 @@ def main(argv=None):
     parser.add_argument("--assets", type=Path, help="verified v5 assets directory including the frozen PNGs")
     parser.add_argument("--ncu", action="store_true", help="collect optional hardware counters for Qwen step 10")
     parser.add_argument("--stages", nargs="+", choices=tuple(STAGES), default=list(DEFAULT_STAGES))
+    parser.add_argument(
+        "--shards", nargs="+", default=None,
+        help="optional shard keys (or STAGE:SHARD) to run within selected sharded stages",
+    )
     parser.add_argument("--run-mode", choices=("cal3", "formal"), default="formal")
     for name, path in DEFAULT_MODELS.items():
         parser.add_argument(f"--{name}-model", default=path)
@@ -596,6 +697,12 @@ def main(argv=None):
         parser.error("H4 requires a formal run with H1 and H2 observations")
     if "H4" in stages and not {"H1", "H2"}.issubset(stages):
         parser.error("select H1 and H2 with H4 to measure both models' calibration and held-out requests")
+    try:
+        stages, selected_stages = filter_stage_shards(stages, args.shards)
+    except ValueError as error:
+        parser.error(str(error))
+    if not stages:
+        parser.error("no stages or shards matched the selection")
     hardware = (
         {
             "family": "H20",
@@ -606,13 +713,13 @@ def main(argv=None):
         if gpu_indices is not None
         else {"family": "H20", "gpu_count": 1, "gpu_index": args.gpu}
     )
-    selected_stages = {stage: STAGES[stage] for stage in stages}
     plan = {
         "hardware": hardware,
         "gpu_uuid": args.gpu_uuid,
         "run_mode": args.run_mode,
         "model_paths": {name: getattr(args, f"{name}_model") for name in DEFAULT_MODELS},
         "stages": selected_stages,
+        "requested_shards": list(args.shards) if args.shards else None,
         "optional_H5": {"requested": args.ncu, "model": "qwen", "step": 10},
         "dataset": str(args.dataset),
         "assets_override": str(args.assets) if args.assets else None,

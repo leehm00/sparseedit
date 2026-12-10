@@ -547,6 +547,30 @@ class FluxKontextPipeline(
         callback_on_step_end_tensor_inputs: list[str] = ["latents"],
     ) -> torch.Tensor:
         self.transformer.do_true_cfg = do_true_cfg
+        if acceleration_config.method == "sparseedit_perlayer":
+            from vllm_omni.diffusion.models.flux.per_layer_topk import diffuse_flux_per_layer_topk
+
+            return diffuse_flux_per_layer_topk(
+                self,
+                config=acceleration_config,
+                prompt_embeds=prompt_embeds,
+                pooled_prompt_embeds=pooled_prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds,
+                negative_pooled_prompt_embeds=negative_pooled_prompt_embeds,
+                latents=latents,
+                image_latents=image_latents,
+                latent_ids=latent_ids,
+                text_ids=text_ids,
+                negative_text_ids=negative_text_ids,
+                timesteps=timesteps,
+                do_true_cfg=do_true_cfg,
+                guidance=guidance,
+                true_cfg_scale=true_cfg_scale,
+                height=height,
+                width=width,
+                callback_on_step_end=callback_on_step_end,
+                callback_on_step_end_tensor_inputs=callback_on_step_end_tensor_inputs,
+            )
         if acceleration_config.uses_custom_transformer_path:
             return diffuse_with_flux_kontext_acceleration(
                 self,

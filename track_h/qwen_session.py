@@ -24,12 +24,13 @@ class H20QwenDenoiser(QwenSparseDenoiser):
         forced=None,
         session=None,
         compact_attention="varlen",
+        online: bool = True,
         online_budget_scale: float = 1.0,
         online_max_consecutive_reuse: int | None = None,
     ):
         graph = variant == "graph"
         super().__init__(pipeline, config, mode="ready", freeze_text=True,
-                         joint_cfg=variant != "serial", graph=variant != "serial", online=True,
+                         joint_cfg=variant != "serial", graph=variant != "serial", online=online,
                          compact_attention=compact_attention,
                          online_budget_scale=online_budget_scale,
                          online_max_consecutive_reuse=online_max_consecutive_reuse)

@@ -577,7 +577,9 @@ def _diffuse_sparseedit_paper_original(
         grid_height == grid_width and grid_height in (48, 64)
         and count == reference_count == grid_height * grid_width
     )
+    no_refresh_env = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_NO_REFRESH", "").strip() == "1"
     if paper_enabled:
+        expected_refresh = (0, 15) if no_refresh_env else (15,)
         if (
             variant != "graph_reuse"
             or config.sparseedit_cfg_execution != ("budget" if paper_joint else "serial")
@@ -585,7 +587,9 @@ def _diffuse_sparseedit_paper_original(
             or float(true_cfg_scale) != 4.0
             or latents.shape[0] != 1
             or not compatible_route_grid
-            or (len(timesteps), config.sparseedit_warmup_steps, config.sparseedit_refresh_interval) != (28, 8, 15)
+            or len(timesteps) != 28
+            or config.sparseedit_warmup_steps != 8
+            or config.sparseedit_refresh_interval not in expected_refresh
             or not 0 < config.sparseedit_ratio < 1
         ):
             raise ValueError("Track A paper budget requires CFG4 graph_reuse, batch1, 768/1024px, W8 and refresh23")
@@ -695,10 +699,18 @@ def _diffuse_sparseedit_paper_original(
         native_sigmas = [*flow_times, *(_sigma_value(sigma) for sigma in sigmas[len(timesteps):])]
         raw_scale = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_BUDGET_SCALE", "").strip()
         raw_max_reuse = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_MAX_CONSECUTIVE_REUSE", "").strip()
+        raw_fixed_reuse = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_FIXED_REUSE_STEPS", "").strip()
+        fixed_reuse_steps = (
+            tuple(int(tok.strip()) for tok in raw_fixed_reuse.split(",") if tok.strip())
+            if raw_fixed_reuse
+            else None
+        )
         paper_budget = TensorBudgetController(
             native_sigmas,
             budget_scale=float(raw_scale) if raw_scale else 1.0,
             max_consecutive_reuse=int(raw_max_reuse) if raw_max_reuse else None,
+            fixed_reuse_steps=fixed_reuse_steps,
+            disable_refresh=no_refresh_env,
         )
     warmup_flow_time = _sigma_value(sigmas[warmup])
     if not math.isfinite(warmup_flow_time) or warmup_flow_time <= 0.0:
@@ -1409,6 +1421,8 @@ def _diffuse_sparseedit_paper_original(
                         refresh = calibration.should_refresh(step, drift_score)
                     elif calibration.early:
                         refresh = step == 23
+                if paper_budget is not None and paper_budget.disable_refresh:
+                    refresh = False
                 dense = ratio == 1 or step < warmup or refresh
                 decision = None
                 if online_enabled:
@@ -2187,6 +2201,11 @@ def _diffuse_sparseedit_paper_original(
                         from .konly_routing import bind_selected_template
 
                         route_stats = prefix if prefix is not None else route_state.finish(warmup=warmup)
+                        forced_profile = os.environ.get("SPARSEEDIT_TRACK_A_PAPER_FORCE_PROFILE", "").strip()
+                        if paper_enabled and forced_profile in ("aggressive", "conservative"):
+                            route_stats["original_profile"] = route_stats["profile"]
+                            route_stats["profile"] = forced_profile
+                            route_stats["forced_profile"] = forced_profile
                         old_k = active_count
                         selected_k = count * (1 if route_stats["profile"] == "aggressive" else 2) // 5
                         if paper_joint:

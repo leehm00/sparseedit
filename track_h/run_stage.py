@@ -250,17 +250,22 @@ def qwen_sparse(
         "online_serial",
         "forced_graph", "forced_graph_masked", "forced_eager", "forced_eager_masked", "forced_serial",
     )
-    joint = arm.startswith("online_kb") or arm in (
+    eager_joint_arm = arm in ("varlen_joint_cfg_b2_eager", "masked_joint_cfg_b2_eager")
+    joint = arm.startswith("online_kb") or eager_joint_arm or arm in (
         "varlen_joint_cfg_b2", "masked_joint_cfg_b2",
         "forced_graph", "forced_graph_masked", "forced_eager", "forced_eager_masked",
     )
-    graph = joint and arm not in ("forced_eager", "forced_eager_masked")
-    compact_attention = "masked" if (arm.endswith("_masked") or arm in (
-        "masked_joint_cfg_b2", "online_kb_masked", "forced_graph_masked", "forced_eager_masked",
-    )) else "varlen"
+    graph = joint and not eager_joint_arm and arm not in ("forced_eager", "forced_eager_masked")
+    compact_attention = "masked" if (
+        arm.endswith("_masked") or arm.startswith("masked_joint_cfg_b2")
+        or arm in ("online_kb_masked", "forced_graph_masked", "forced_eager_masked")
+    ) else "varlen"
     config = QwenSparseEditConfig(ratio=ratio)
     mode = "direct" if arm == "direct" else "ready"
-    if online:
+    use_h20_denoiser = online or eager_joint_arm or (
+        arm in ("varlen_joint_cfg_b2", "masked_joint_cfg_b2") and session is not None
+    )
+    if use_h20_denoiser:
         from qwen_session import H20QwenDenoiser
 
         variant = "graph" if graph else "eager" if joint else "serial"
@@ -269,9 +274,11 @@ def qwen_sparse(
             online_kwargs["online_budget_scale"] = online_budget_scale
         if online_max_consecutive_reuse is not None:
             online_kwargs["online_max_consecutive_reuse"] = online_max_consecutive_reuse
+        if not online:
+            online_kwargs["online"] = False
         denoiser = H20QwenDenoiser(
-            pipeline, config, variant=variant, forced=forced, session=session, compact_attention=compact_attention,
-            **online_kwargs,
+            pipeline, config, variant=variant, forced=forced, session=session,
+            compact_attention=compact_attention, **online_kwargs,
         )
     else:
         denoiser = QwenSparseDenoiser(pipeline, config, mode=mode, freeze_text=joint or arm == "cond_persist_b1",
@@ -922,8 +929,31 @@ def longcat(out, model, formal):
     return rows
 
 
+def _execute_shard(stage, shard_key, out, model_path, formal):
+    """Run one sharded Track H sub-experiment by stage name."""
+    if stage == "H6":
+        from h6_ablations import execute_h6
+
+        return execute_h6(shard_key, out, model_path, formal)
+    if stage == "H7":
+        from h7_baselines import execute_h7
+
+        return execute_h7(shard_key, out, model_path, formal)
+    if stage == "H8":
+        from h8_hopper_followups import execute_h8
+
+        return execute_h8(shard_key, out, model_path, formal)
+    if stage == "H9":
+        from h9_paper_closure import execute_h9
+
+        return execute_h9(shard_key, out, model_path, formal)
+    from h10_unified_h20 import execute_h10
+
+    return execute_h10(shard_key, out, model_path, formal)
+
+
 def execute(args, out):
-    if args.stage in ("H6", "H7", "H8", "H9"):
+    if args.stage in ("H6", "H7", "H8", "H9", "H10"):
         entries = STAGES[args.stage]["shards"]
         if args.shard is not None:
             entry = next(e for e in entries if e["key"] == args.shard)
@@ -937,21 +967,7 @@ def execute(args, out):
             )
             if model_path is None:
                 raise ValueError(f"{args.stage} shard {args.shard} requires --model")
-            if args.stage == "H6":
-                from h6_ablations import execute_h6
-
-                return execute_h6(entry["key"], out, model_path, args.mode == "formal")
-            if args.stage == "H7":
-                from h7_baselines import execute_h7
-
-                return execute_h7(entry["key"], out, model_path, args.mode == "formal")
-            if args.stage == "H8":
-                from h8_hopper_followups import execute_h8
-
-                return execute_h8(entry["key"], out, model_path, args.mode == "formal")
-            from h9_paper_closure import execute_h9
-
-            return execute_h9(entry["key"], out, model_path, args.mode == "formal")
+            return _execute_shard(args.stage, entry["key"], out, model_path, args.mode == "formal")
 
         from gpu_pool import _rewrite_session_entry
 
@@ -967,22 +983,7 @@ def execute(args, out):
             if model_path is None:
                 raise ValueError(f"{args.stage} shard {entry['key']} requires model path")
             shard_out = out / "shards" / entry["key"]
-            if args.stage == "H6":
-                from h6_ablations import execute_h6
-
-                status = execute_h6(entry["key"], shard_out, model_path, args.mode == "formal")
-            elif args.stage == "H7":
-                from h7_baselines import execute_h7
-
-                status = execute_h7(entry["key"], shard_out, model_path, args.mode == "formal")
-            elif args.stage == "H8":
-                from h8_hopper_followups import execute_h8
-
-                status = execute_h8(entry["key"], shard_out, model_path, args.mode == "formal")
-            else:
-                from h9_paper_closure import execute_h9
-
-                status = execute_h9(entry["key"], shard_out, model_path, args.mode == "formal")
+            status = _execute_shard(args.stage, entry["key"], shard_out, model_path, args.mode == "formal")
             if status != "PASS":
                 return status
             rel = Path("shards") / entry["key"]

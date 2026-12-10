@@ -185,6 +185,7 @@ def verify_gpu(uuid, *, worker_active=False, allow_self=False):
 def native_worker(
     model_path, *, gpu_uuid, dense_graph=False, paper_budget=False, paper_joint=False,
     paper_budget_scale=None, paper_max_consecutive_reuse=None,
+    paper_force_profile=None, paper_fixed_reuse_steps=None, paper_no_refresh=False,
     profile=False, route=False, session="off", cache_backend=None, cache_config=None, source_root=None,
     encoder_residency="resident", stage_memory=False, attention_backend=None,
     profile_step=None, profile_dir=None, ncu_step=None,
@@ -196,6 +197,11 @@ def native_worker(
     source = Path(source_root or RUNTIME_SOURCE).resolve()
     prior_paths = list(sys.path)
     paths = [str(source), *(p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p)]
+    fixed_reuse_str = (
+        "" if paper_fixed_reuse_steps is None
+        else paper_fixed_reuse_steps if isinstance(paper_fixed_reuse_steps, str)
+        else ",".join(str(int(s)) for s in paper_fixed_reuse_steps)
+    )
     env = {
         "PYTHONPATH": os.pathsep.join(paths),
         "SPARSEEDIT_TRACK_A_GRAPH_MODE": "v4",
@@ -208,6 +214,11 @@ def native_worker(
         "SPARSEEDIT_TRACK_A_PAPER_MAX_CONSECUTIVE_REUSE": (
             "" if paper_max_consecutive_reuse is None else str(int(paper_max_consecutive_reuse))
         ),
+        "SPARSEEDIT_TRACK_A_PAPER_FORCE_PROFILE": (
+            "" if not paper_force_profile else str(paper_force_profile)
+        ),
+        "SPARSEEDIT_TRACK_A_PAPER_FIXED_REUSE_STEPS": fixed_reuse_str,
+        "SPARSEEDIT_TRACK_A_PAPER_NO_REFRESH": str(int(bool(paper_no_refresh))),
         "SPARSEEDIT_TRACK_A_ROUTE": str(int(route)),
         "SPARSEEDIT_TRACK_A_SESSION": session,
         "SPARSEEDIT_TRACK_A_DEVICE_LEDGER": str(int(profile)),
