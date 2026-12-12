@@ -1815,6 +1815,37 @@ def _summarize_h10(
     return out_data, "\n".join(lines) + "\n"
 
 
+def _summarize_h11(run_dir, *, enable_psnr):
+    rows = _load_stage_rows(run_dir, "H11")
+    if not rows:
+        return {}, ""
+    exact, fallback = _build_dense_lookups(rows, ref_arms=("dense",))
+    requests = _summarize_request_groups(rows, ref_lookup_exact=exact, ref_lookup_fallback=fallback,
+                                         enable_psnr=enable_psnr)
+    lines = ["## 11. H11 Qwen Joint-CFG attention", _render_request_table(rows, requests, ref_label="dense"),
+             "Changes are relative to varlen. Negative values indicate lower latency. "
+             "The 95% intervals resample input images in pairs."]
+    shards = {}
+    def delta(rec):
+        low, high = rec["ci95_pct"]
+        return f"{rec['change_pct']:+.2f}% [{low:+.2f}, {high:+.2f}]"
+
+    for shard, data in _find_json_files(run_dir, "H11", "summary.json"):
+        shards[shard] = data
+        lines.append(f"### {shard} on {data['gpu_uuid']} (Torch {data['torch']}, cuDNN {data['cudnn']})")
+        lines.append(_md_table(
+            ["Split", "Candidate", "N", "Identical traces", "Same PNG", "Full step", "Sparse step",
+             "Request", "Request wins"],
+            [[p["split"], p["candidate"], str(p["n"]), str(p["same_trajectory"]), str(p["same_png"]),
+              delta(p["full"]), delta(p["sparse"]), delta(p["request"]), str(p["request"]["candidate_wins"])]
+             for p in data["comparisons"]]))
+        for arm, names in data["attention_kernels"].items():
+            lines.append(f"- {arm} step 10 " + (", ".join(n[:140] for n in names) or "unclassified"))
+        for arm, error in data["unsupported"].items():
+            lines.append(f"- {arm} UNSUPPORTED {error}")
+    return {"requests": requests, "shards": shards}, "\n\n".join(lines)
+
+
 def summarize_run(
     run_dir: Path,
     *,
@@ -1890,6 +1921,8 @@ def summarize_run(
         enable_psnr=enable_psnr,
     )
 
+    h11_data, h11_md = _summarize_h11(run_dir, enable_psnr=enable_psnr)
+
     # Also emit per-task-type stratification for H1/H2/H3 online_heldout if present in main run
     main_strat_entries = []
     for stage, stage_rows in (("H1", h1_rows_cache), ("H2", h2_rows_cache), ("H3", h3_rows_cache)):
@@ -1900,7 +1933,7 @@ def summarize_run(
     main_strat_md = ""
     if main_strat_entries:
         main_strat_data, main_strat_table = _summarize_task_stratification(main_strat_entries, enable_psnr=enable_psnr)
-        strat_sec_num = 11 if h10_md else (10 if h9_md else 9)
+        strat_sec_num = 12 if h11_md else 11 if h10_md else (10 if h9_md else 9)
         main_strat_md = f"## {strat_sec_num}. Per-Task-Type Stratified Held-Out Summary (GEdit-Bench 11 Categories)\n\n" + main_strat_table
 
     sections = [
@@ -1920,6 +1953,8 @@ def summarize_run(
         sections.append(h9_md)
     if h10_md:
         sections.append(h10_md)
+    if h11_md:
+        sections.append(h11_md)
     if main_strat_md:
         sections.append(main_strat_md)
 
@@ -1938,6 +1973,7 @@ def summarize_run(
         "H8": h8_data,
         "H9": h9_data,
         "H10": h10_data,
+        "H11": h11_data,
         "task_stratification": main_strat_data,
     }
     return md, payload

@@ -629,6 +629,12 @@ def test_h10_unified_tables_summarize_and_clip_discovery(tmp_path: Path) -> None
                 "png_sha256": sha_rq,
             }
         )
+    rq_rows = [
+        dict(row, source_id=f"{split}_{idx}", case_tag=f"{split}_{idx}", split=split)
+        for split, size in (("regret_cal3", 3), ("regret_indep6", 6))
+        for idx in range(size)
+        for row in rq_rows
+    ]
     (rq_dir / "requests.json").write_text(json.dumps(rq_rows), encoding="utf-8")
     (rq_dir / "regret_grid.json").write_text(
         json.dumps({"cells": [{"budget_pct": 20, "arm": "masked_joint_cfg_b2", "n_warm": 1, "median_wall_ms": 18500.0}]}),

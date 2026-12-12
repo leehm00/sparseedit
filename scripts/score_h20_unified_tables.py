@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Aggregate Track H H1-H10 runs into unified H20 paper tables and PyGim Selection Regret analysis."""
+# SPDX-License-Identifier: Apache-2.0
+"""Aggregate Track H H1-H11 runs into unified H20 paper tables and PyGim Selection Regret analysis."""
 
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from roofline_calibration import calibrate_runs, same_device
 from score_h20_v5 import (  # noqa: E402
     base_features,
     fixed_features,
@@ -56,7 +58,7 @@ def _md_table(headers: list[str], rows: list[list[str]]) -> str:
 
 
 def _infer_row_model(stage: str, row: dict[str, Any]) -> str:
-    if stage == "H1":
+    if stage in ("H1", "H11"):
         return "qwen"
     if stage in ("H2", "H7"):
         return "flux"
@@ -87,15 +89,16 @@ def _infer_row_model(stage: str, row: dict[str, Any]) -> str:
 
 
 def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
-    """Load and merge H1-H10 request rows, sessions, and H10 summary files across run directories."""
+    """Load and merge H1-H11 request rows, sessions, and H10 summary files across run directories."""
     stage_rows: dict[str, dict[tuple, dict[str, Any]]] = defaultdict(dict)
     sessions_by_stage: dict[str, list[dict[str, Any]]] = defaultdict(list)
     h10_artifacts: dict[str, dict[str, Any]] = {}
+    attention = {}
 
     for rdir in run_dirs:
         if not rdir.is_dir():
             continue
-        for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10"):
+        for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10", "H11"):
             sdir = rdir / stage
             if not sdir.is_dir():
                 continue
@@ -113,7 +116,21 @@ def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
                     copied["_run_dir"] = str(rdir)
                     if shard_name is not None:
                         copied["_shard"] = shard_name
+                    elif str(copied.get("png", "")).startswith("shards/"):
+                        copied["_shard"] = Path(copied["png"]).parts[1]
                     copied["_model"] = _infer_row_model(stage, copied)
+                    copied.setdefault("budget_pct", round(100 * copied.get("ratio", 0)))
+                    if stage == "H3" and not copied["arm"].startswith("dense"):
+                        # Older H3 receipts store the effective budget in the adjacent trace.
+                        trace = (req_path.parent / copied.get("png", "missing/output.png")).with_name("trace.json")
+                        if "effective_ratio" not in copied and trace.is_file():
+                            shape = _read_json(trace)
+                            copied["effective_ratio"] = shape["active_count"] / shape["generated_tokens"]
+                        if "request_overhead_ms" not in copied and "computed_forward_ms" in copied:
+                            copied["request_overhead_ms"] = max(
+                                0, copied["request_wall_ms"] - copied["computed_forward_ms"]
+                                - copied["reuse_steps"] * copied.get("reuse_step_ms", 0)
+                            )
                     key = (
                         copied["_model"],
                         int(copied.get("resolution") or 0),
@@ -135,6 +152,11 @@ def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
                 if isinstance(data, list):
                     sessions_by_stage[stage].extend(data)
 
+            if stage in ("H10", "H11"):
+                for path in sorted(sdir.glob("shards/*qwen*/summary.json")):
+                    summary = _read_json(path)
+                    if summary.get("comparisons"):
+                        attention[path.parent.name] = summary["comparisons"]
             if stage == "H10":
                 for fname in ("equivalence_summary.json", "perlayer_summary.json", "regret_grid.json"):
                     for fpath in sorted(sdir.glob(f"shards/*/{fname}")):
@@ -147,6 +169,7 @@ def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
         "stages": all_rows_by_stage,
         "sessions": dict(sessions_by_stage),
         "h10_artifacts": h10_artifacts,
+        "attention": attention,
     }
 
 
@@ -159,16 +182,51 @@ def _dense_lookup_by_case(rows: list[dict[str, Any]]) -> dict[tuple[str, int, st
     return lookup
 
 
+def online_main_table(merged, issues):
+    """Use source-paired wall times, including graph capture, on one GPU per group."""
+    table = []
+    for stage, model, arms in (("H2", "flux", ("online_pack", "online_pad64")),
+                               ("H3", "longcat", ("online_kb",)),
+                               ("H11", "qwen", ("online_kb", "online_kb_masked"))):
+        for side in ([1024] if model == "longcat" else [768, 1024]):
+            rows = [r for r in merged["stages"].get(stage, [])
+                    if r["resolution"] == side and r["split"] == "online_heldout"]
+            if not rows:
+                continue
+            dense = {r["source_id"]: r for r in rows if r["arm"] == "dense"}
+            for arm in arms:
+                items = [r for r in rows if r["arm"] == arm]
+                try:
+                    uuid = same_device(items + list(dense.values()))
+                    if (len(dense) != 48 or len(items) != 48 or set(dense) != {r["source_id"] for r in items}
+                            or any(dense[r["source_id"]]["case_tag"] != r["case_tag"] for r in items)):
+                        raise ValueError("expected 48 unique Dense pairs")
+                except ValueError as exc:
+                    issues.append(f"{stage} {side} {arm} unavailable ({exc})")
+                    continue
+                baseline = mean(r["request_wall_ms"] for r in dense.values())
+                wall = mean(r["request_wall_ms"] for r in items)
+                table.append(dict(stage=stage, model=model, resolution=side, arm=arm, n=len(items),
+                                  gpu_uuid=uuid, mean_dense_ms=baseline, mean_request_ms=wall,
+                                  speedup=baseline/wall,
+                                  full_share_pct=100 * mean(r["full_steps"]*r["dense_step_ms"] for r in items) / wall))
+    return table
+
+
 def compute_fixed48_attribution(merged: dict[str, Any], *, a40_baseline: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Compute H20 3-model fixed-trace N=48 attribution and Fig. 2 fixed-tax breakdown."""
-    all_rows = [r for lst in merged["stages"].values() for r in lst]
-    dense_map = _dense_lookup_by_case(all_rows)
+    dense_map = _dense_lookup_by_case([
+        r for st in ("H1", "H2", "H3") for r in merged["stages"].get(st, [])
+        if r["split"] == "online_heldout"
+    ])
     h10_rows = merged["stages"].get("H10", [])
     target_splits = {"online_heldout", "fixed_heldout"}
 
     grouped: dict[tuple[str, int, str], list[dict[str, Any]]] = defaultdict(list)
     for row in h10_rows:
-        if str(row.get("split")) in target_splits and int(row.get("budget_pct", 20)) == 20:
+        if not row.get("_shard", "").startswith("fixed48-"):
+            continue
+        if str(row.get("split")) in target_splits and int(row["budget_pct"]) == 20:
             grouped[(str(row["_model"]), int(row["resolution"]), str(row["arm"]))].append(row)
 
     results: list[dict[str, Any]] = []
@@ -188,7 +246,7 @@ def compute_fixed48_attribution(merged: dict[str, Any], *, a40_baseline: dict[st
                 if w > 0:
                     r_taxes.append(tax / w)
             d_row = dense_map.get((model, res, str(r.get("case_tag") or r.get("source_id") or "")))
-            if d_row and w > 0:
+            if d_row and d_row["source_id"] == r["source_id"] and w > 0:
                 speedups.append(float(d_row["request_wall_ms"]) / w)
 
         entry = {
@@ -200,9 +258,10 @@ def compute_fixed48_attribution(merged: dict[str, Any], *, a40_baseline: dict[st
             "mean_wall_ms": _mean_or_none(walls),
             "median_sparse_step_ms": _median_or_none(sparse_ms),
             "mean_sparse_step_ms": _mean_or_none(sparse_ms),
-            "median_tax_ms": _median_or_none(taxes),
-            "median_r_tax_pct": (100.0 * median(r_taxes)) if r_taxes else None,
-            "median_speedup_vs_dense": _median_or_none(speedups),
+            "n_dense_pairs": len(speedups),
+            "median_overhead_ms": _median_or_none(taxes),
+            "median_overhead_pct": (100.0 * median(r_taxes)) if r_taxes else None,
+            "median_speedup_vs_dense": _median_or_none(speedups) if len(speedups) == len(items) else None,
         }
         if a40_baseline:
             a40_key = f"{model}_{res}_{arm}"
@@ -234,132 +293,90 @@ def compute_equivalence_table(merged: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def compute_expanded_h4_prediction(merged: dict[str, Any]) -> list[dict[str, Any]]:
-    """Evaluate cal3-calibrated cost model predictions on disjoint N=48 held-out arms."""
-    by_stage = merged["stages"]
-    all_rows = [r for lst in by_stage.values() for r in lst]
-
-    def _rows_for(model: str, res: int, split: str, arm: str) -> list[dict[str, Any]]:
-        return [
-            r for r in all_rows
-            if r["_model"] == model
-            and int(r["resolution"]) == res
-            and str(r.get("split")) == split
-            and str(r.get("arm")) == arm
-        ]
-
-    specs = [
-        ("flux", 768, "sparseedit_pack", "online_pack"),
-        ("flux", 768, "sparseedit_pad64", "online_pad64"),
-        ("flux", 1024, "sparseedit_pack", "online_pack"),
-        ("flux", 1024, "sparseedit_pad64", "online_pad64"),
-        ("qwen", 768, "varlen_joint_cfg_b2", "online_kb"),
-        ("qwen", 1024, "varlen_joint_cfg_b2", "online_kb"),
-        ("qwen", 768, "masked_joint_cfg_b2", "online_kb_masked"),
-        ("qwen", 1024, "masked_joint_cfg_b2", "online_kb_masked"),
-        ("longcat", 1024, "ready", "online_kb"),
-        ("longcat", 1024, "sparse_graph", "online_kb"),
-    ]
-    out: list[dict[str, Any]] = []
-    for model, res, fixed_arm, online_arm in specs:
-        fixed_cal = _rows_for(model, res, "cal3", fixed_arm)
-        holdout = _rows_for(model, res, "online_heldout", online_arm)
-        if not fixed_cal or not holdout:
+def compute_step_fits(merged):
+    """Fit t_sparse = alpha + beta * r on the three calibration sources only."""
+    rows = [r for r in merged["stages"].get("H10", [])
+            if r["split"] == "regret_cal3" and not r["arm"].startswith("online_")
+            and not r.get("capture_trials")]
+    out = []
+    for (model, res, arm), items in sorted(_group_by(
+        rows, lambda r: (r["_model"], r["resolution"], r["arm"])
+    ).items()):
+        if len({r["source_id"] for r in items}) != 3 or len(items) != 9:
             continue
-        # Reuse step timing calibrated strictly on online_cal3
-        reuse_cal = [
-            base_features(r) | {"reuse_ms": r["reuse_step_ms"]}
-            for r in _rows_for(model, res, "online_cal3", online_arm)
-            if int(r.get("reuse_steps") or 0) > 0
-        ]
-        try:
-            pred = predict_group(
-                [fixed_features(r) for r in fixed_cal],
-                [online_features(r) for r in holdout],
-                reuse_cal,
-            )
-        except Exception:
-            continue
-        cal = pred["calibration"]
-        val = pred["validation"]
-        out.append(
-            {
-                "group": f"{model}_{res}_{fixed_arm}->{online_arm}",
-                "model": model,
-                "resolution": res,
-                "fixed_arm": fixed_arm,
-                "online_arm": online_arm,
-                "n_cal": len(fixed_cal),
-                "n_heldout": len(holdout),
-                "tau_pre_ms": cal["tau_pre"],
-                "rho_step_ms": cal["rho_step"],
-                "alpha_outside_ms": cal["alpha_outside"],
-                "mean_predicted_ms": val["mean_predicted_ms"],
-                "mean_measured_ms": val["mean_measured_ms"],
-                "bias_pct": val["bias_pct"],
-                "mape_pct": val["mape_pct"],
-                "status": val.get("status"),
-            }
-        )
+        fit = calibrate_runs([
+            dict(source_id=r["source_id"], gpu_uuid=r["gpu_uuid"], budget_pct=r["budget_pct"],
+                 ratio=r.get("effective_ratio", r["ratio"]), sparse_ms=r["sparse_step_ms"])
+            for r in items
+        ])
+        alpha, beta = fit["alpha_ms"], fit["beta_ms"]
+        physical = alpha >= 0 and beta > 0
+        out.append(dict(model=model, resolution=res, arm=arm, alpha_ms=alpha, beta_ms=beta,
+                        r_squared=fit["r_squared"], r_tax_pct=100 * alpha / beta if physical else None,
+                        fixed_share_at_20_pct=100 * alpha / (alpha + .2 * beta) if physical else None,
+                        gpu_uuid=fit["gpu_uuid"], points=fit["points"]))
     return out
 
 
-def _estimate_candidate_amortized_ms(
-    cand_rows: list[dict[str, Any]],
-    *,
-    cal_capture_ms: float | None = None,
-    horizon: int,
-) -> tuple[float | None, float | None]:
-    """Return (measured_amortized_ms, analytical_predicted_ms) for candidate arm over session length R."""
-    if not cand_rows:
-        return None, None
-    cold_rows = [r for r in cand_rows if int(r.get("repetition") or 0) == 0 and float(r.get("capture_trials") or 0) > 0]
-    warm_rows = [r for r in cand_rows if float(r.get("capture_trials") or 0) == 0]
-    if not warm_rows:
-        warm_rows = cand_rows
-
-    warm_ms = float(median(float(r["request_wall_ms"]) for r in warm_rows))
-    if cold_rows:
-        cold_ms = float(median(float(r["request_wall_ms"]) for r in cold_rows))
-        meas_cap = float(median(float(r.get("capture_wall_ms") or max(0.0, cold_ms - warm_ms)) for r in cold_rows))
-    else:
-        cold_ms = warm_ms
-        meas_cap = 0.0
-
-    # Measured out-of-sample amortized latency across R requests
-    meas_r = (cold_ms + (horizon - 1) * warm_ms) / horizon
-
-    # Analytical cost estimate from step timing + capture tax
-    comp_med = median(float(r.get("computed_forward_ms") or warm_ms) for r in warm_rows)
-    out_med = median(float(r.get("request_overhead_ms") or 0.0) for r in warm_rows)
-    reuse_med = median(float(r.get("reuse_steps") or 0.0) * float(r.get("reuse_step_ms") or 0.0) for r in warm_rows)
-    pred_warm = comp_med + out_med + reuse_med
-    cap_cost = cal_capture_ms if cal_capture_ms is not None else meas_cap
-    pred_r = pred_warm + (cap_cost / horizon if cold_rows or (cal_capture_ms and cal_capture_ms > 0) else 0.0)
-    return meas_r, pred_r
-
-
-def compute_selection_regret(merged: dict[str, Any]) -> list[dict[str, Any]]:
-    """Compute PyGim-style discrete configuration Selection Regret across session horizons R."""
-    all_rows = [r for lst in merged["stages"].values() for r in lst]
-    regret_rows = [
-        r for r in all_rows
-        if str(r.get("split") or "").startswith("regret_")
+def compute_expanded_h4_prediction(merged, issues=None):
+    """Fit and evaluate within the original stage, resolution and GPU UUID."""
+    specs = [
+        ("H2", "flux", "sparseedit_pack", "online_pack"),
+        ("H2", "flux", "sparseedit_pad64", "online_pad64"),
+        ("H1", "qwen", "varlen_joint_cfg_b2", "online_kb"),
+        ("H8", "qwen", "masked_joint_cfg_b2", "online_kb_masked"),
+        ("H3", "longcat", "sparse_graph", "online_kb"),
     ]
-    cal_rows = [
-        r for r in all_rows
-        if str(r.get("split") or "") == "cal3"
-    ]
-    cal_capture_by_arm: dict[tuple[str, int, str], float] = {}
-    for (model, res, arm), items in _group_by(cal_rows, lambda r: (str(r["_model"]), int(r["resolution"]), str(r["arm"]))).items():
-        caps = [float(r.get("capture_wall_ms") or 0.0) for r in items if float(r.get("capture_trials") or 0) > 0]
-        if caps:
-            cal_capture_by_arm[(model, res, arm)] = float(median(caps))
+    out = []
+    for stage, model, fixed_arm, online_arm in specs:
+        for res in ([1024] if model == "longcat" else [768, 1024]):
+            rows = [r for r in merged["stages"].get(stage, [])
+                    if r["_model"] == model and int(r["resolution"]) == res]
+            fixed = [r for r in rows if r["split"] == "cal3" and r["arm"] == fixed_arm]
+            held = [r for r in rows if r["split"] == "online_heldout" and r["arm"] == online_arm]
+            if not (fixed or held):
+                continue
+            group = f"{model}_{res}_{fixed_arm}->{online_arm}"
+            try:
+                reuse = [base_features(r) | {"reuse_ms": r["reuse_step_ms"]} for r in rows
+                         if r["split"] == "online_cal3" and r["arm"] == online_arm and r["reuse_steps"]]
+                if not held:
+                    raise ValueError("missing online_heldout")
+                pred = predict_group([fixed_features(r) for r in fixed], [online_features(r) for r in held], reuse)
+            except (KeyError, ValueError) as exc:
+                if issues is None:
+                    raise
+                issues.append(f"{stage} {group} unavailable ({exc})")
+                continue
+            cal, val = pred["calibration"], pred["validation"]
+            measured = mean(x["observed_ms"] for x in val["predictions"])
+            predicted = mean(x["predicted_ms"] for x in val["predictions"])
+            out.append(dict(group=group, model=model, resolution=res, fixed_arm=fixed_arm, online_arm=online_arm,
+                            n_cal=len(fixed), n_heldout=len(held), gpu_uuid=cal["gpu_uuid"],
+                            alpha_ms=cal["alpha_ms"], beta_ms=cal["beta_ms"],
+                            outside_ms=cal["constants"]["outside_ms"],
+                            mean_predicted_ms=predicted, mean_measured_ms=measured,
+                            bias_pct=100 * (predicted / measured - 1), mape_pct=val["mape_pct"],
+                            mape_ci95_pct=val["mape_ci95_pct"], status=pred["status"]))
+    return out
 
-    cells = _group_by(
-        regret_rows,
-        lambda r: (str(r["_model"]), int(r["resolution"]), int(r.get("budget_pct") or round(100 * float(r.get("ratio") or 0.0)))),
-    )
+
+def _amortized_ms(rows, horizon):
+    # Match the cold request to its own hot repeat. FLUX has one cold pair per
+    # budget, Qwen and LongCat have one pair per source.
+    hot = {r["source_id"]: r["request_wall_ms"] for r in rows if not r.get("capture_trials")}
+    cold = [r for r in rows if r.get("capture_trials")]
+    if not hot or any(r["source_id"] not in hot for r in cold):
+        raise ValueError("incomplete cold/hot pair")
+    extra = median(r["request_wall_ms"] - hot[r["source_id"]] for r in cold) if cold else 0
+    return median(hot.values()) + extra / horizon
+
+
+def compute_selection_regret(merged, issues=None):
+    """Choose on disjoint cal3 and measure on six evaluation sources."""
+    rows = [r for r in merged["stages"].get("H10", [])
+            if r["split"].startswith("regret_") and not r["arm"].startswith("online_")]
+    cells = _group_by(rows, lambda r: (r["_model"], int(r["resolution"]), int(r["budget_pct"])))
 
     eager_defaults = {
         "flux": ("standard_fastops", "direct"),
@@ -379,27 +396,32 @@ def compute_selection_regret(merged: dict[str, Any]) -> list[dict[str, Any]]:
 
     out: list[dict[str, Any]] = []
     for (model, res, budget_pct), items in sorted(cells.items()):
-        by_arm = _group_by(items, lambda r: str(r["arm"]))
-        # Exclude online dynamic routing rows from the fixed-trace candidate grid
-        candidate_arms = [arm for arm in sorted(by_arm) if not arm.startswith("online_")]
-        if len(candidate_arms) < 2:
+        by_arm = _group_by([r for r in items if r["split"] != "regret_cal3"], lambda r: r["arm"])
+        if not by_arm:
             continue
-
+        cal = _group_by([r for r in items if r["split"] == "regret_cal3"], lambda r: r["arm"])
+        try:
+            same_device(items)
+            if len(by_arm) < 2 or set(by_arm) != set(cal):
+                raise ValueError("missing matching regret_cal3 candidates")
+            def sources(group, expected):
+                sets = [{r["source_id"] for r in records} for records in group.values()]
+                if len(sets[0]) != expected or any(s != sets[0] for s in sets):
+                    raise ValueError(f"expected {expected} paired sources per candidate")
+                return sets[0]
+            if sources(cal, 3) & sources(by_arm, 6):
+                raise ValueError("calibration and evaluation overlap")
+            for group in (cal, by_arm):
+                for records in group.values():
+                    _amortized_ms(records, 1)
+        except ValueError as exc:
+            if issues is None:
+                raise
+            issues.append(f"D3 {model} {res} k{budget_pct} unavailable ({exc})")
+            continue
         for horizon in REGRET_HORIZONS:
-            meas_scores: dict[str, float] = {}
-            pred_scores: dict[str, float] = {}
-            for arm in candidate_arms:
-                meas_r, pred_r = _estimate_candidate_amortized_ms(
-                    by_arm[arm],
-                    cal_capture_ms=cal_capture_by_arm.get((model, res, arm)),
-                    horizon=horizon,
-                )
-                if meas_r is not None and pred_r is not None:
-                    meas_scores[arm] = meas_r
-                    pred_scores[arm] = pred_r
-            if len(meas_scores) < 2:
-                continue
-
+            pred_scores = {arm: _amortized_ms(cal[arm], horizon) for arm in sorted(cal)}
+            meas_scores = {arm: _amortized_ms(by_arm[arm], horizon) for arm in sorted(by_arm)}
             oracle_arm = min(meas_scores, key=lambda a: meas_scores[a])
             model_arm = min(pred_scores, key=lambda a: pred_scores[a])
             oracle_ms = meas_scores[oracle_arm]
@@ -447,8 +469,7 @@ def compute_selection_regret(merged: dict[str, Any]) -> list[dict[str, Any]]:
 
 def compute_d1_d2_tables(merged: dict[str, Any]) -> dict[str, Any]:
     """Summarize D1 per-layer Top-K and D2 request/step controller ablations."""
-    all_rows = [r for lst in merged["stages"].values() for r in lst]
-    dense_map = _dense_lookup_by_case(all_rows)
+    dense_map = _dense_lookup_by_case(merged["stages"].get("H2", []))
     h10_rows = merged["stages"].get("H10", [])
 
     def _summarize_arm_list(rows: list[dict[str, Any]], *, extra_fields: tuple[str, ...] = ()) -> list[dict[str, Any]]:
@@ -471,7 +492,7 @@ def compute_d1_d2_tables(merged: dict[str, Any]) -> dict[str, Any]:
                 "median_full_steps": _median_or_none([float(r["full_steps"]) for r in items]),
                 "median_sparse_steps": _median_or_none([float(r["sparse_steps"]) for r in items]),
                 "median_reuse_steps": _median_or_none([float(r["reuse_steps"]) for r in items]),
-                "median_speedup_vs_dense": _median_or_none(speedups),
+                "median_speedup_vs_dense": _median_or_none(speedups) if len(speedups) == len(items) else None,
             }
             for field in extra_fields:
                 vals = [float(r[field]) for r in items if r.get(field) is not None]
@@ -516,28 +537,50 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines = [
         "# Track H Unified H20 Analysis & SIGMETRICS Tables",
         "",
-        f"Run dirs: {', '.join(f'`{d}`' for d in report['provenance']['run_dirs'])}",
+        f"Run directories {', '.join(f'`{d}`' for d in report['provenance']['run_dirs'])}",
         "",
     ]
 
+    lines.append("## Online H20 requests (48 paired sources per row)\n")
+    lines.append(_md_table(
+        ["Stage", "Model", "Res", "Arm", "Mean Dense(ms)", "Mean request(ms)", "Ratio of means", "Full step share"],
+        [[r["stage"], r["model"], str(r["resolution"]), r["arm"], _fmt(r["mean_dense_ms"], 1),
+          _fmt(r["mean_request_ms"], 1), _fmt(r["speedup"], 3, "x"), _fmt(r["full_share_pct"], 2, "%")]
+         for r in report["online_main"]]))
+    lines.append("## Qwen paired changes relative to varlen (negative means faster)\n")
+    def change(values):
+        low, high = values["ci95_pct"]
+        return f"{values['change_pct']:+.2f}% [{low:+.2f}, {high:+.2f}]"
+
+    lines.append(_md_table(
+        ["Shard", "Protocol", "Candidate", "N", "Identical traces", "Sparse step (95% CI)", "Request (95% CI)"],
+        [[shard, "fixed 20%" if shard.startswith("fixed48") else pair["split"], pair["candidate"],
+          str(pair["n"]), str(pair["same_trajectory"]), change(pair["sparse"]), change(pair["request"])]
+         for shard, pairs in sorted(report["attention"].items()) for pair in pairs]))
     lines.append("## 1. H20 3-Model Fixed-Trace N=48 Attribution & Fixed-Tax Decomposition\n")
     t1_rows = [
         [
             r["model"], str(r["resolution"]), r["arm"], str(r["n"]),
             _fmt(r["median_wall_ms"], 1), _fmt(r["median_sparse_step_ms"], 1),
-            _fmt(r["median_tax_ms"], 1), _fmt(r["median_r_tax_pct"], 1, "%"),
-            _fmt(r["median_speedup_vs_dense"], 2, "x"),
+            _fmt(r["median_overhead_ms"], 1), _fmt(r["median_overhead_pct"], 1, "%"),
+            str(r["n_dense_pairs"]), _fmt(r["median_speedup_vs_dense"], 2, "x"),
         ]
         for r in report["fixed48_attribution"]
     ]
     lines.append(_md_table(
-        ["Model", "Res", "Arm", "N", "MedWall(ms)", "MedSparse(ms)", "MedTax(ms)", "r_tax", "MedSpeedup"],
+        ["Model", "Res", "Arm", "N", "MedWall(ms)", "MedSparse(ms)", "Residual(ms)", "Residual(%)", "Dense pairs", "MedSpeedup"],
         t1_rows,
     ))
 
+    lines.append("\n### 1.1 Steady sparse-step fits on cal3 at 10%, 20% and 35%\n")
+    lines.append(_md_table(
+        ["Model", "Res", "Arm", "alpha(ms)", "beta(ms)", "R²", "r_tax", "Fixed share at 20%"],
+        [[r["model"], str(r["resolution"]), r["arm"], _fmt(r["alpha_ms"], 2), _fmt(r["beta_ms"], 2),
+          _fmt(r["r_squared"], 4), _fmt(r["r_tax_pct"], 2, "%"), _fmt(r["fixed_share_at_20_pct"], 2, "%")]
+         for r in report["step_fits"]]))
     lines.append("\n## 2. Layer 1 Byte-Exact Equivalence Verification\n")
     t2_rows = [
-        [r["shard"], r["reference_arm"], r["arm"], f"{r['matched']}/{r['total']}", "PASS" if r["all_exact"] else "FAIL"]
+        [r["shard"], r["reference_arm"], r["arm"], f"{r['matched']}/{r['total']}", "INCOMPLETE" if r["total"] != 48 else "PASS" if r["all_exact"] else "FAIL"]
         for r in report["layer1_equivalence"]
     ]
     lines.append(_md_table(["Shard", "RefArm", "Arm", "Exact", "Status"], t2_rows))
@@ -546,14 +589,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     t3_rows = [
         [
             r["group"], str(r["n_cal"]), str(r["n_heldout"]),
-            _fmt(r["tau_pre_ms"], 1), _fmt(r["rho_step_ms"], 1),
+            _fmt(r["alpha_ms"], 1), _fmt(r["beta_ms"], 1),
             _fmt(r["mean_predicted_ms"], 1), _fmt(r["mean_measured_ms"], 1),
             _fmt(r["bias_pct"], 2, "%"), _fmt(r["mape_pct"], 2, "%"),
+            " – ".join(_fmt(v, 2, "%") for v in r["mape_ci95_pct"]), r["status"],
         ]
         for r in report["h4_expanded"]
     ]
     lines.append(_md_table(
-        ["Group", "N_cal", "N_eval", "tau_pre(ms)", "rho_step(ms)", "Pred(ms)", "Meas(ms)", "Bias", "MAPE"],
+        ["Group", "N_cal", "N_eval", "alpha(ms)", "beta(ms)", "Pred(ms)", "Meas(ms)", "Bias", "MAPE", "95% CI", "Status"],
         t3_rows,
     ))
 
@@ -614,6 +658,9 @@ def render_markdown(report: dict[str, Any]) -> str:
     ]
     lines.append(_md_table(["Split", "Arm", "N", "MedWall(ms)", "MedSparse(ms)", "D/S/R", "MedSpeedup"], d2s_rows))
 
+    if report["unavailable"]:
+        lines.append("## Unavailable estimates\n")
+        lines.extend("- " + issue for issue in report["unavailable"])
     return "\n".join(lines) + "\n"
 
 
@@ -624,8 +671,13 @@ def build_unified_report(
 ) -> dict[str, Any]:
     merged = load_merged_runs(run_dirs)
     a40_data = _read_json(a40_baseline_path) if a40_baseline_path and a40_baseline_path.is_file() else None
+    issues = []
     return {
-        "schema_version": 1,
+        "schema_version": 2,
+        "unavailable": issues,
+        "step_fits": compute_step_fits(merged),
+        "online_main": online_main_table(merged, issues),
+        "attention": merged["attention"],
         "kind": "h20_unified_tables",
         "provenance": {
             "run_dirs": merged["run_dirs"],
@@ -634,8 +686,8 @@ def build_unified_report(
         },
         "fixed48_attribution": compute_fixed48_attribution(merged, a40_baseline=a40_data),
         "layer1_equivalence": compute_equivalence_table(merged),
-        "h4_expanded": compute_expanded_h4_prediction(merged),
-        "selection_regret": compute_selection_regret(merged),
+        "h4_expanded": compute_expanded_h4_prediction(merged, issues),
+        "selection_regret": compute_selection_regret(merged, issues),
         "d1_d2": compute_d1_d2_tables(merged),
     }
 

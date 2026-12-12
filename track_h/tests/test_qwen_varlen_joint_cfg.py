@@ -61,7 +61,7 @@ def test_unmasked_packed_attention_matches_serial_cpu(monkeypatch):
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
 
 
-def compact_plan_fixture(device, dtype):
+def compact_plan_fixture(device, dtype, *, attention="varlen"):
     torch.manual_seed(110)
     model = QwenImageTransformer2DModel(
         patch_size=1, in_channels=4, out_channels=4, num_layers=2,
@@ -75,7 +75,7 @@ def compact_plan_fixture(device, dtype):
              "negative": None}
     shapes = [[(1, 2, 2), (1, 2, 2)]]
     timestep = torch.tensor([0.5], device=device)
-    arena = native.QwenCacheArena(masks, {name: t.shape[1] for name, t in text.items()})
+    arena = native.QwenCacheArena(masks, {name: t.shape[1] for name, t in text.items()}, attention=attention)
     dense_cache = native.QwenSparseKVCache("ready")
     calls = {}
     for branch, embeddings in text.items():
@@ -164,3 +164,25 @@ def test_cuda_shared_pool_replay_in_alternating_budget_order():
         torch.testing.assert_close(replayed, eager, rtol=0, atol=0)
     assert all(plan.graph_pool == pool for plan in plans.values())
     assert [plan.replays["joint"] for plan in plans.values()] == [2, 3]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires one locked CUDA device")
+@torch.inference_mode()
+def test_h11_backend_scope_during_graph_capture_and_replay():
+    from h11_qwen_attention import compact_backend
+    original = native.QwenCompactPlan.forward
+    flags = torch.backends.cuda.flash_sdp_enabled()
+    outputs = []
+    for layout, backend in (("varlen", None), ("masked", None), ("masked", "EFFICIENT_ATTENTION")):
+        model, hidden, shapes, timestep, arena, *_ = compact_plan_fixture("cuda", torch.bfloat16, attention=layout)
+        plan = native.QwenCompactPlan(model, arena, shapes, hidden, 2, timestep)
+        observed = {}
+        with compact_backend(backend, observed):
+            plan.bind(hidden, torch.tensor([0, 2], device="cuda"), timestep)
+            plan.replay("joint")
+            plan.bind(hidden, torch.tensor([1, 3], device="cuda"), timestep)
+            outputs.append(plan.replay("joint").clone())
+        assert observed["layout"] == layout
+        assert native.QwenCompactPlan.forward is original and torch.backends.cuda.flash_sdp_enabled() == flags
+    for result in outputs[1:]:
+        torch.testing.assert_close(result, outputs[0], rtol=.05, atol=.02)

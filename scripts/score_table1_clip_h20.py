@@ -2950,6 +2950,8 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
         return "FLUX.1 Kontext Dev"
     if st == "H3":
         return "LongCat-Image-Edit"
+    if st == "H11":
+        return "Qwen-Image-Edit"
     if st in ("H6", "H8", "H9", "H10"):
         png_rel = str(row.get("png") or "").lower()
         shard_hint = str(row.get("_shard") or "").lower()
@@ -3007,7 +3009,7 @@ def _parse_schema_d_track_h(
 ) -> list[CandidateConfig]:
     """Parse Track H v5 / H8 / H9 runs (H1, H2, H3, H6, H7, H8, H9) into CandidateConfigs."""
     stage_requests: list[tuple[str, Path, list[dict[str, Any]]]] = []
-    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10"):
+    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10", "H11"):
         stage_dir = run_dir / stage
         if not stage_dir.is_dir():
             continue
@@ -3955,6 +3957,8 @@ def render_markdown_report(
                 else "## 4. Track H v5 / H8 Frozen CLIP Summary"
             )
         )
+        if any(g.config_id.startswith("H11|") for g in th_scored):
+            sec4_title = "## 4. Track H through H11 Frozen CLIP Summary"
         lines.append(f"\n{sec4_title}\n")
         th_rows: list[list[str]] = []
 
@@ -4117,8 +4121,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--spec", type=Path, default=None, help="Optional JSON mapping specific (model, benchmark, method) cells to run_dir/config_id.")
     p.add_argument("--gedit-dataset", type=Path, default=Path("/data7/homie/datasets/GEdit-Bench"), help="Offline GEdit-Bench Arrow directory.")
     p.add_argument("--kontext-dataset", type=Path, default=Path("/data7/homie/datasets/kontext-bench"), help="Offline KontextBench directory.")
-    p.add_argument("--track-h-run", type=Path, action="append", default=[], help="Optional Track H v5 / H8 / H9 / H10 run directory to score with frozen CLIP.")
-    p.add_argument("--track-h-ref-run", type=Path, default=None, help="Optional Track H v5 reference run directory for H8/H9/H10 Dense pairing.")
+    p.add_argument("--track-h-run", type=Path, action="append", default=[], help="Optional Track H v5 / H8 / H9 / H10 / H11 run directory to score with frozen CLIP.")
+    p.add_argument("--track-h-ref-run", type=Path, default=None, help="Optional Track H v5 reference run directory for H8/H9/H10/H11 Dense pairing.")
     p.add_argument("--dense-ref-dir", type=Path, default=None, help="Alias for --track-h-ref-run.")
     p.add_argument("--assets-dir", type=Path, default=REPO_ROOT / "assets", help="Track H assets directory (for Track H input images).")
     p.add_argument("--clip-model", type=Path, default=None, help="Explicit local directory of openai/clip-vit-base-patch32.")

@@ -59,6 +59,8 @@ WORKLOAD_PRIORITY = {
     "H10-regret-grid-longcat-1024": 49,
     "H10-regret-grid-qwen-768": 50,
     "H10-regret-grid-flux-768": 51,
+    "H11-qwen-attention-1024": 52,
+    "H11-qwen-attention-768": 53,
 }
 
 

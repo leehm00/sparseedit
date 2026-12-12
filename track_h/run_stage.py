@@ -45,6 +45,7 @@ def record(path, *, case, side, split, ratio, rep, arm, wall, timing, out):
         png=str((path / "output.png").relative_to(out)), png_sha256=sha(path / "output.png"),
         instruction=case["instruction"], gpu_uuid=os.environ["CUDA_VISIBLE_DEVICES"], **timing,
     )
+    row["budget_pct"] = round(100 * ratio)
     write(path / "record.json", row)
     print(side, split, ratio, rep, case["case_tag"], arm, wall, flush=True)
     return row
@@ -240,7 +241,8 @@ def qwen_dense(torch, pipeline, options, image, prompt, path, graph):
 
 def qwen_sparse(
     torch, pipeline, options, image, prompt, path, ratio, arm, trace,
-    *, forced=None, session=None, online_budget_scale: float = 1.0, online_max_consecutive_reuse: int | None = None,
+    *, forced=None, session=None, paired_graph_pool=False,
+    online_budget_scale: float = 1.0, online_max_consecutive_reuse: int | None = None,
 ):
     from track_h_qwen.native import patch
     from track_h_qwen.frozen.qwen_image.sparseedit_native_pipeline import QwenSparseDenoiser
@@ -283,6 +285,10 @@ def qwen_sparse(
     else:
         denoiser = QwenSparseDenoiser(pipeline, config, mode=mode, freeze_text=joint or arm == "cond_persist_b1",
                                       graph=graph, joint_cfg=joint, compact_attention=compact_attention)
+    if paired_graph_pool:
+        if not graph or online or session is not None:
+            raise ValueError("paired graph pool requires an independent fixed joint graph")
+        denoiser._graph_pool = torch.cuda.graph_pool_handle()
 
     def release_before_decode(original):
         def decode(*args, **kwargs):
@@ -318,7 +324,7 @@ def qwen_sparse(
     replays = metadata["graph_replays"]
     if graph:
         expected = {"joint": sparse_steps}
-        require_pool = compact_attention == "varlen" or online
+        require_pool = compact_attention == "varlen" or online or paired_graph_pool
         if metadata["compact_attention"] != compact_attention or (
             require_pool and not metadata["shared_graph_pool"]
         ):
@@ -919,6 +925,11 @@ def longcat(out, model, formal):
                             elif denoiser.graph:
                                 timing.update(capture_trials=0, capture_wall_ms=0.0)
                             digests.add(sha(target / "output.png"))
+                            timing.update(
+                                effective_ratio=result.trace.active_count / result.trace.generated_tokens,
+                                request_overhead_ms=max(0, wall * 1000 - timing["computed_forward_ms"]
+                                                        - timing["reuse_steps"] * timing["reuse_step_ms"]),
+                            )
                         timing.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                                       peak_reserved_bytes=torch.cuda.max_memory_reserved())
                         check_no_foreign_cuda_process()
@@ -947,13 +958,17 @@ def _execute_shard(stage, shard_key, out, model_path, formal):
         from h9_paper_closure import execute_h9
 
         return execute_h9(shard_key, out, model_path, formal)
+    if stage == "H11":
+        from h11_qwen_attention import execute_h11
+
+        return execute_h11(shard_key, out, model_path, formal)
     from h10_unified_h20 import execute_h10
 
     return execute_h10(shard_key, out, model_path, formal)
 
 
 def execute(args, out):
-    if args.stage in ("H6", "H7", "H8", "H9", "H10"):
+    if "shards" in STAGES.get(args.stage, {}):
         entries = STAGES[args.stage]["shards"]
         if args.shard is not None:
             entry = next(e for e in entries if e["key"] == args.shard)

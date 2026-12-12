@@ -101,6 +101,11 @@ STAGES = {
                 {"key": "regret-grid-qwen-1024", "model": "qwen", "resolution": 1024},
                 {"key": "regret-grid-longcat-1024", "model": "longcat", "resolution": 1024},
             ]},
+    "H11": {"models": ["qwen"], "resolutions": [768, 1024],
+            "shards": [
+                {"key": f"qwen-attention-{side}", "model": "qwen", "resolution": side}
+                for side in (768, 1024)
+            ]},
 }
 DEFAULT_MODELS = {
     "qwen": "/data7/homie/models/Qwen-Image-Edit",
@@ -345,7 +350,7 @@ def run(args, stages, plan, assets):
                 with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
-                    if stage in ("H6", "H8", "H9", "H10"):
+                    if stage in ("H6", "H8", "H9", "H10", "H11"):
                         cmd.extend((
                             "--qwen-model", str(Path(plan["model_paths"]["qwen"]).resolve()),
                             "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),
@@ -640,7 +645,7 @@ def filter_stage_shards(stages, requested_shards):
         if filtered:
             selected_stages[stage] = {
                 **spec,
-                "models": [m for m in spec["models"] if any(e["model"] == m for e in filtered)],
+                "models": [m for m in spec.get("models", [spec.get("model")]) if any(e["model"] == m for e in filtered)],
                 "resolutions": sorted({e["resolution"] for e in filtered}),
                 "shards": filtered,
             }
@@ -724,6 +729,13 @@ def main(argv=None):
         "dataset": str(args.dataset),
         "assets_override": str(args.assets) if args.assets else None,
     }
+    if (ROOT / ".git").exists():
+        try:
+            plan["git_revision"] = subprocess.check_output(
+                ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL,
+            ).strip()
+        except (OSError, subprocess.CalledProcessError):
+            plan["git_revision"] = None
     if gpu_indices is not None:
         plan["workloads"] = workloads(selected_stages, args.ncu)
     if (ROOT / "package_manifest.json").exists():

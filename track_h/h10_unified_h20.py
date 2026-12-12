@@ -10,7 +10,7 @@ from statistics import mean, median
 import time
 from typing import Any
 
-from hopper_io import sha, write
+from hopper_io import write
 from h8_hopper_followups import _ensure_source_on_path
 from run_stage import (
     ASSETS,
@@ -100,7 +100,7 @@ def _check_byte_exact_equivalence(
             "reference_arm": ref_arm,
             "matched": matched,
             "total": total,
-            "all_exact": total > 0 and matched == total,
+            "all_exact": total > 0 and matched == total == len(by_key),
             "mismatches": mismatches[:10],
         }
     return {
@@ -391,26 +391,27 @@ def run_regret_grid_flux(out: Path, model: Path, *, side: int, formal: bool) -> 
                     )
                     sessions.append(sess)
 
-    # Online joint sessions on cases[0] for online_pack / online_pad64 at default ratio 0.2
-    with native_worker(model, paper_budget=True, paper_joint=True, **common) as worker:
-        for arm in ("online_pack", "online_pad64"):
-            for case in cases:
-                target = cell(out, side, split, 0.2, 0, case["case_tag"], arm)
-                wall, timing, _ = run_flux_case(worker, target, case, side, 0.2, arm, None)
-                rows.append(
-                    record(
-                        target,
-                        case=case,
-                        side=side,
-                        split=split,
-                        ratio=0.2,
-                        rep=0,
-                        arm=arm,
-                        wall=wall,
-                        timing=timing,
-                        out=out,
+    # Separate online controls for the evaluation cohort.
+    if formal:
+        with native_worker(model, paper_budget=True, paper_joint=True, **common) as worker:
+            for arm in ("online_pack", "online_pad64"):
+                for case in cases:
+                    target = cell(out, side, split, 0.2, 0, case["case_tag"], arm)
+                    wall, timing, _ = run_flux_case(worker, target, case, side, 0.2, arm, None)
+                    rows.append(
+                        record(
+                            target,
+                            case=case,
+                            side=side,
+                            split=split,
+                            ratio=0.2,
+                            rep=0,
+                            arm=arm,
+                            wall=wall,
+                            timing=timing,
+                            out=out,
+                        )
                     )
-                )
 
     write(out / "sessions.json", sessions)
     grid = _summarize_regret_grid(rows, sessions)
@@ -442,6 +443,7 @@ def _close_qwen_session(session: dict[str, Any], torch: Any) -> None:
 def run_fixed48_qwen(out: Path, model: Path, *, side: int, formal: bool) -> tuple[list[dict], dict[str, Any]]:
     """Run U1b/U4 Qwen SM90 masked cal3 sweep (10/20/35%) and N=48 fixed 20% attribution."""
     import torch
+    from h11_qwen_attention import MASKED, VARLEN, trace_id, paired_results
     from PIL import Image
     from track_h_qwen.native import patch
     from track_h_qwen.frozen.qwen_image.sparseedit_native_trace import load_qwen_trace
@@ -514,9 +516,9 @@ def run_fixed48_qwen(out: Path, model: Path, *, side: int, formal: bool) -> tupl
 
             # 2. Full N=48 held-out fixed 20% attribution (when formal=True)
             if formal:
-                heldout_arms = ("direct", "ready", "cond_persist_b1", "masked_joint_cfg_b2")
+                heldout_arms = ("direct", "ready", "cond_persist_b1", "varlen_joint_cfg_b2", "masked_joint_cfg_b2")
                 ratio = 0.2
-                for case in test:
+                for index, case in enumerate(test):
                     tag = case["case_tag"]
                     witness = out / "traces" / str(side) / "k20" / tag
                     with Image.open(case["input_path"]) as raw:
@@ -536,9 +538,9 @@ def run_fixed48_qwen(out: Path, model: Path, *, side: int, formal: bool) -> tupl
                                 None,
                             )
                         trace = load_qwen_trace(witness / "trace.json")
-                        for arm in heldout_arms:
+                        for arm in second_order(heldout_arms, index):
                             target = cell(out, side, "online_heldout", ratio, 0, tag, arm)
-                            wall, timing, _ = qwen_sparse(
+                            wall, timing, actual = qwen_sparse(
                                 torch,
                                 pipeline,
                                 {**options, "generator": torch.Generator(device="cuda").manual_seed(SEED)},
@@ -548,7 +550,9 @@ def run_fixed48_qwen(out: Path, model: Path, *, side: int, formal: bool) -> tupl
                                 ratio,
                                 arm,
                                 trace,
+                                paired_graph_pool=arm in (MASKED, VARLEN),
                             )
+                            timing["trace_id"] = trace_id(actual)
                             rows.append(
                                 record(
                                     target,
@@ -583,6 +587,8 @@ def run_fixed48_qwen(out: Path, model: Path, *, side: int, formal: bool) -> tupl
         "resolution": side,
         "requests": len(rows),
         "heldout_requests": len(heldout_rows),
+        "comparisons": [paired_results(heldout_rows, split="online_heldout", reference=VARLEN,
+                                       candidate=MASKED, expected=48, fixed=True)] if formal else [],
         "equivalence": equiv,
     }
 
@@ -813,6 +819,11 @@ def _run_longcat_arm(
             peak_reserved_bytes=torch.cuda.max_memory_reserved(),
         )
         check_no_foreign_cuda_process()
+        timing.update(
+            effective_ratio=result.trace.active_count / result.trace.generated_tokens,
+            request_overhead_ms=max(0, wall_s * 1000 - timing["computed_forward_ms"]
+                                    - timing["reuse_steps"] * timing["reuse_step_ms"]),
+        )
         return wall_s * 1000.0, timing, result.trace
     finally:
         if own_denoiser:
@@ -1359,7 +1370,26 @@ def execute_h10(shard: str, out: Path, model: Path, formal: bool) -> str:
         "regret-grid-qwen-1024": lambda: run_regret_grid_qwen(out, model, side=1024, formal=formal),
         "regret-grid-longcat-1024": lambda: run_regret_grid_longcat(out, model, formal=formal),
     }
+    # Each D3 calibration uses fresh workers on this shard's locked UUID. The
+    # evaluation cases never provide timing constants for their own selection.
+    calibration = []
+    if formal and shard.startswith("regret-grid-"):
+        cal_dir = out / "calibration"
+        cal_dir.mkdir()
+        family, side = shard.removeprefix("regret-grid-").split("-")
+        if family == "longcat":
+            cal_rows, _ = run_regret_grid_longcat(cal_dir, model, formal=False)
+        else:
+            runner = run_regret_grid_flux if family == "flux" else run_regret_grid_qwen
+            cal_rows, _ = runner(cal_dir, model, side=int(side), formal=False)
+        calibration = [dict(row, png="calibration/" + row["png"]) for row in cal_rows]
+        write(cal_dir / "requests.json", cal_rows)
     rows, summary = dispatch[shard]()
+    if calibration:
+        summary["calibration_requests"] = len(calibration)
+        summary["evaluation_requests"] = len(rows)
+        rows = calibration + rows
+        summary["requests"] = len(rows)
     write(out / "requests.json", rows)
     write(out / "summary.json", summary)
     check_no_foreign_cuda_process()

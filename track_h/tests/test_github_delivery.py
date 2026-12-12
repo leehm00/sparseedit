@@ -852,6 +852,15 @@ def test_qwen_sparse_preserves_shared_graph_pool_metadata_until_run_returns(tmp_
         saved = json.loads((case_dir / "execution.json").read_text())
         assert saved["shared_graph_pool"] is expected_pool
     assert len(empty_calls) >= 4
+    fake_torch.cuda.graph_pool_handle = lambda: ("pool", 2)
+    for arm in ("masked_joint_cfg_b2", "varlen_joint_cfg_b2"):
+        target = tmp_path / f"paired_{arm}"
+        target.mkdir()
+        _, timing, _ = run_stage.qwen_sparse(
+            fake_torch, fake_pipeline, {}, img, "edit prompt", target, .2, arm, FakeTrace(),
+            paired_graph_pool=True,
+        )
+        assert timing["shared_graph_pool"]
 
 
 def test_h6_and_h7_lazy_import_hygiene():

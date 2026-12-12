@@ -1009,6 +1009,8 @@ def render_viescore_markdown(
             if has_h10
             else "\n## 3. Track H v5 / H8 / H9 VIEScore Summary\n"
         )
+        if any(g.config_id.startswith("H11|") for g in th_groups):
+            sec3_title = "\n## 3. Track H through H11 VIEScore Summary\n"
         lines.append(sec3_title)
 
         def _th_sort_key(x: VIEScoreGroupResult):
@@ -1110,8 +1112,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--data-root", type=Path, default=None, help="Historical run root (defaults to /data7/homie/data if no explicit run flags passed).")
     p.add_argument("--run-dir", type=Path, action="append", default=[], help="Explicit historical/ablation run directory (repeatable).")
     p.add_argument("--spec", type=Path, default=None, help="Optional Table 1 spec JSON.")
-    p.add_argument("--track-h-run", type=Path, action="append", default=[], help="Track H v5 / H8 / H9 / H10 run directory (repeatable).")
-    p.add_argument("--track-h-ref-run", type=Path, default=None, help="Track H reference run directory for H8/H9/H10 Dense pairing.")
+    p.add_argument("--track-h-run", type=Path, action="append", default=[], help="Track H v5 / H8 / H9 / H10 / H11 run directory (repeatable).")
+    p.add_argument("--track-h-ref-run", type=Path, default=None, help="Track H reference run directory for H8/H9/H10/H11 Dense pairing.")
     p.add_argument("--dense-ref-dir", type=Path, default=None, help="Alias for --track-h-ref-run.")
     p.add_argument("--assets-dir", type=Path, default=clip_mod.REPO_ROOT / "assets", help="Track H assets directory.")
     p.add_argument("--gedit-dataset", type=Path, default=Path("/data7/homie/datasets/GEdit-Bench"), help="Offline GEdit-Bench Arrow directory.")

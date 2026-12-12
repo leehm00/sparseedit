@@ -4,6 +4,20 @@ Track H runs one model at a time on one 96 GB NVIDIA H20. The launcher holds the
 physical GPU UUID lock while each BF16 transformer, VAE and text encoder stays
 resident for its stage.
 
+## H20 paper experiments
+
+For a checkout with H1–H8 and the first H9 run already available, follow the
+[H20 experiment and scoring guide](track_h/H20_EXPERIMENTS.md). The command
+below schedules four H9 follow-ups, all thirteen H10 shards, two paired Qwen
+H11 comparisons and the H5 profiling job. The original default stages remain
+available through `run_h20.sh`.
+
+```bash
+git pull --ff-only origin track-h-v5
+bash track_h/run_h20_closure.sh --gpus 0,1,2,3,4,5 --dry-run --check-inputs
+bash track_h/run_h20_closure.sh --gpus 0,1,2,3,4,5 --run-mode formal
+```
+
 ## Run on h20-server
 
 ```bash
