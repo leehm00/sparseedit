@@ -35,6 +35,11 @@ from vllm_omni.diffusion.models.flux.acceleration import (
     gather_tokens,
     scatter_tokens_,
 )
+from vllm_omni.diffusion.models.flux.kernel_opt_hooks import (
+    get_kernel_opt_mode,
+    kernel_opt_eligible,
+    run_fused_qk_attention,
+)
 from vllm_omni.diffusion.models.flux.per_layer_topk import (
     FluxPerLayerTopKState,
     forward_per_layer_blocks,
@@ -340,9 +345,19 @@ class FluxAttention(torch.nn.Module):
         key = key.unflatten(-1, (self.to_qkv.num_kv_heads, -1))
         value = value.unflatten(-1, (self.to_qkv.num_kv_heads, -1))
 
+        ctx_mode = getattr(acceleration_context, "kernel_opt_mode", None)
+        kernel_opt_mode = ctx_mode if ctx_mode is not None else get_kernel_opt_mode()
+        use_kernel_opt = kernel_opt_eligible(
+            mode=kernel_opt_mode,
+            context=acceleration_context,
+            direct=direct,
+            image_rotary_emb=image_rotary_emb,
+            attention_mask=attention_mask,
+        )
         normalize = direct_sparse_ops.rms_norm if direct == "eager" else lambda module, x: module(x)
-        query = normalize(self.norm_q, query)
-        key = normalize(self.norm_k, key)
+        if not use_kernel_opt:
+            query = normalize(self.norm_q, query)
+            key = normalize(self.norm_k, key)
 
         encoder_query = encoder_key = encoder_value = None
         frozen_text = getattr(acceleration_context, "freeze_text", False)
@@ -364,92 +379,111 @@ class FluxAttention(torch.nn.Module):
             encoder_key = encoder_key.unflatten(-1, (self.add_kv_proj.num_kv_heads, -1))
             encoder_value = encoder_value.unflatten(-1, (self.add_kv_proj.num_kv_heads, -1))
 
-            encoder_query = normalize(self.norm_added_q, encoder_query)
-            encoder_key = normalize(self.norm_added_k, encoder_key)
+            if not use_kernel_opt:
+                encoder_query = normalize(self.norm_added_q, encoder_query)
+                encoder_key = normalize(self.norm_added_k, encoder_key)
 
-        specialized_result: tuple[torch.Tensor, torch.Tensor, bool] | None = None
-        if isinstance(acceleration_context, FluxSparseAttentionContext):
-            specialized_result = resolve_specialized_kv(
-                key=key,
-                value=value,
-                encoder_key=encoder_key,
-                encoder_value=encoder_value,
+        if use_kernel_opt:
+            out_dtype = query.dtype
+            hidden_states = run_fused_qk_attention(
+                mode=kernel_opt_mode,
+                attn_module=self,
+                q_img=query,
+                k_img=key,
+                v_img=value,
+                q_txt=encoder_query,
+                k_txt=encoder_key,
+                v_txt=encoder_value,
                 hidden_states=hidden_states,
-                encoder_hidden_states=encoder_hidden_states,
+                image_rotary_emb=image_rotary_emb,
                 context=acceleration_context,
-                rope=self.rope,
             )
-
-        if specialized_result is None:
-            if isinstance(acceleration_context, FluxSparseAttentionContext):
-                key, value = self._resolve_sparse_image_kv(
-                    key,
-                    value,
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    context=acceleration_context,
-                )
-            elif isinstance(acceleration_context, FluxPerLayerTopKState):
-                key, value = resolve_perlayer_image_kv(
-                    key,
-                    value,
-                    hidden_states=hidden_states,
-                    encoder_hidden_states=encoder_hidden_states,
-                    context=acceleration_context,
-                )
-
-            if encoder_hidden_states is not None:
-                query = torch.cat([encoder_query, query], dim=1)
-                key = torch.cat([encoder_key, key], dim=1)
-                value = torch.cat([encoder_value, value], dim=1)
-            key_already_rotated = False
+            hidden_states = hidden_states.flatten(2, 3)
+            hidden_states = hidden_states.to(out_dtype)
         else:
-            key, value, key_already_rotated = specialized_result
-            if encoder_hidden_states is not None:
-                # Query/text output paths remain unchanged; only K/V already
-                # contain the text segment from the stable joint cache.
-                query = torch.cat([encoder_query, query], dim=1)
+            specialized_result: tuple[torch.Tensor, torch.Tensor, bool] | None = None
+            if isinstance(acceleration_context, FluxSparseAttentionContext):
+                specialized_result = resolve_specialized_kv(
+                    key=key,
+                    value=value,
+                    encoder_key=encoder_key,
+                    encoder_value=encoder_value,
+                    hidden_states=hidden_states,
+                    encoder_hidden_states=encoder_hidden_states,
+                    context=acceleration_context,
+                    rope=self.rope,
+                )
 
-        rotate = direct_sparse_ops.rotary if direct == "eager" else self.rope
-        if isinstance(acceleration_context, FluxSparseAttentionContext) and acceleration_context.full_rotary_emb:
-            if image_rotary_emb is not None:
-                query_cos, query_sin = image_rotary_emb
+            if specialized_result is None:
+                if isinstance(acceleration_context, FluxSparseAttentionContext):
+                    key, value = self._resolve_sparse_image_kv(
+                        key,
+                        value,
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        context=acceleration_context,
+                    )
+                elif isinstance(acceleration_context, FluxPerLayerTopKState):
+                    key, value = resolve_perlayer_image_kv(
+                        key,
+                        value,
+                        hidden_states=hidden_states,
+                        encoder_hidden_states=encoder_hidden_states,
+                        context=acceleration_context,
+                    )
+
+                if encoder_hidden_states is not None:
+                    query = torch.cat([encoder_query, query], dim=1)
+                    key = torch.cat([encoder_key, key], dim=1)
+                    value = torch.cat([encoder_value, value], dim=1)
+                key_already_rotated = False
+            else:
+                key, value, key_already_rotated = specialized_result
+                if encoder_hidden_states is not None:
+                    # Query/text output paths remain unchanged; only K/V already
+                    # contain the text segment from the stable joint cache.
+                    query = torch.cat([encoder_query, query], dim=1)
+
+            rotate = direct_sparse_ops.rotary if direct == "eager" else self.rope
+            if isinstance(acceleration_context, FluxSparseAttentionContext) and acceleration_context.full_rotary_emb:
+                if image_rotary_emb is not None:
+                    query_cos, query_sin = image_rotary_emb
+                    query = rotate(query, query_cos.to(query.dtype), query_sin.to(query.dtype))
+                if not key_already_rotated:
+                    key_cos, key_sin = acceleration_context.full_rotary_emb
+                    key = rotate(key, key_cos.to(key.dtype), key_sin.to(key.dtype))
+            elif isinstance(acceleration_context, FluxPerLayerTopKState) and acceleration_context.kv_action == "update_active":
+                query_cos, query_sin = (
+                    image_rotary_emb
+                    if image_rotary_emb is not None
+                    else acceleration_context.query_rotary(query.device)
+                )
                 query = rotate(query, query_cos.to(query.dtype), query_sin.to(query.dtype))
-            if not key_already_rotated:
                 key_cos, key_sin = acceleration_context.full_rotary_emb
                 key = rotate(key, key_cos.to(key.dtype), key_sin.to(key.dtype))
-        elif isinstance(acceleration_context, FluxPerLayerTopKState) and acceleration_context.kv_action == "update_active":
-            query_cos, query_sin = (
-                image_rotary_emb
-                if image_rotary_emb is not None
-                else acceleration_context.query_rotary(query.device)
-            )
-            query = rotate(query, query_cos.to(query.dtype), query_sin.to(query.dtype))
-            key_cos, key_sin = acceleration_context.full_rotary_emb
-            key = rotate(key, key_cos.to(key.dtype), key_sin.to(key.dtype))
-        else:
-            query, key = apply_rope_to_qk(self.rope, query, key, image_rotary_emb)  # [S, D/2]
+            else:
+                query, key = apply_rope_to_qk(self.rope, query, key, image_rotary_emb)  # [S, D/2]
 
-        attn_metadata = None
-        if attention_mask is not None:
-            if attention_mask.dim() == 3:
-                attention_mask = attention_mask.unsqueeze(1)
-            attn_metadata = AttentionMetadata(attn_mask=attention_mask)
+            attn_metadata = None
+            if attention_mask is not None:
+                if attention_mask.dim() == 3:
+                    attention_mask = attention_mask.unsqueeze(1)
+                attn_metadata = AttentionMetadata(attn_mask=attention_mask)
 
-        segmented = None
-        if (
-            isinstance(acceleration_context, FluxSparseAttentionContext)
-            and acceleration_context.kv_action == "update_active"
-        ):
-            segmented = getattr(acceleration_context.specialized_cache, "attend_sparse", None)
-        if segmented is None:
-            hidden_states = self.attn(query, key, value, attn_metadata)
-        else:
-            if attn_metadata is not None:
-                raise ValueError("segmented reference attention requires an unmasked full context")
-            hidden_states = segmented(acceleration_context.resolve_layer(), query)
-        hidden_states = hidden_states.flatten(2, 3)
-        hidden_states = hidden_states.to(query.dtype)
+            segmented = None
+            if (
+                isinstance(acceleration_context, FluxSparseAttentionContext)
+                and acceleration_context.kv_action == "update_active"
+            ):
+                segmented = getattr(acceleration_context.specialized_cache, "attend_sparse", None)
+            if segmented is None:
+                hidden_states = self.attn(query, key, value, attn_metadata)
+            else:
+                if attn_metadata is not None:
+                    raise ValueError("segmented reference attention requires an unmasked full context")
+                hidden_states = segmented(acceleration_context.resolve_layer(), query)
+            hidden_states = hidden_states.flatten(2, 3)
+            hidden_states = hidden_states.to(query.dtype)
 
         if frozen_text and self.added_kv_proj_dim is not None:
             hidden_states = self.to_out[0](hidden_states.contiguous())

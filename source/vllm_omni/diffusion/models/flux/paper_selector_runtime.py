@@ -236,6 +236,7 @@ class _PendingStep:
         "generated_only",
         "negative_reused",
         "batched_calibration",
+        "graph_captured",
         "graph_replayed",
         "indices",
         "kv_action",
@@ -684,7 +685,51 @@ def _diffuse_sparseedit_paper_original(
         route_state = CleanPredictionWarmupState()
     refresh_interval = config.sparseedit_refresh_interval
     ratio = config.sparseedit_ratio
-    active_count = max(1, min(count, math.floor(count * ratio)))
+    text_token_count = int(prompt_embeds.shape[1])
+    freeze_text = config.sparseedit_freeze_text
+    requested_text_tokens = config.sparseedit_active_text_tokens
+    sparse_text_tokens = resolve_active_text_tokens(
+        requested_text_tokens, config.sparseedit_nonpad_text_end, text_token_count,
+    )
+    from .kernel_opt_hooks import (
+        align_active_count,
+        ensure_pooled_bg_segment_inplace,
+        ensure_pooled_bg_state,
+        get_kernel_opt_mode,
+        get_pooled_bg_gate_threshold,
+        get_pooled_bg_max_active_ratio,
+        get_tile_align_k,
+        reset_pooled_bg_state,
+    )
+
+    kernel_opt_mode = get_kernel_opt_mode(config)
+    if kernel_opt_mode == "two_stage_pooled_bg" and (
+        no_refresh_env
+        or config.sparseedit_refresh_mode != "full"
+        or int(config.sparseedit_refresh_interval) <= 0
+        or config.sparseedit_warmup_ref_freeze_step is not None
+    ):
+        kernel_opt_mode = "fused_qk"
+    tile_align_k = get_tile_align_k(config)
+    pooled_bg_gate_threshold = get_pooled_bg_gate_threshold(config)
+    pooled_bg_max_active_ratio = get_pooled_bg_max_active_ratio(config)
+
+    raw_active_count = max(1, min(count, math.floor(count * ratio)))
+    if tile_align_k and ratio < 1:
+        initial_max_k = (
+            (2 * count) // 5
+            if config.sparseedit_cfg_execution == "budget" and raw_active_count <= (2 * count) // 5
+            else None
+        )
+        active_count = align_active_count(
+            raw_active_count,
+            0 if freeze_text else sparse_text_tokens,
+            count,
+            align=64,
+            max_k=initial_max_k,
+        )
+    else:
+        active_count = raw_active_count
     sigmas = getattr(pipeline.scheduler, "sigmas", None)
     if sigmas is None or len(sigmas) < len(timesteps) or warmup >= len(sigmas):
         raise ValueError(
@@ -851,7 +896,6 @@ def _diffuse_sparseedit_paper_original(
         )
 
     cadence = config.sparseedit_warmup_full_steps
-    text_token_count = int(prompt_embeds.shape[1])
     cfg_requested = config.sparseedit_cfg_execution
     cfg_compatible = bool(
         do_true_cfg
@@ -867,11 +911,6 @@ def _diffuse_sparseedit_paper_original(
         generated_tokens=count,
     )
     cfg_batched = cfg_selected == "batched"
-    freeze_text = config.sparseedit_freeze_text
-    requested_text_tokens = config.sparseedit_active_text_tokens
-    sparse_text_tokens = resolve_active_text_tokens(
-        requested_text_tokens, config.sparseedit_nonpad_text_end, text_token_count,
-    )
     text_prefix = sparse_text_tokens if sparse_text_tokens < text_token_count else None
     if text_prefix is not None and (
         freeze_text or not cfg_batched or not specialized or not layer_fusion or not position_reuse
@@ -913,7 +952,8 @@ def _diffuse_sparseedit_paper_original(
     negative_specialized: SpecializedKVCache | None = None
     plan: SpecializedExecutionPlan | None = None
     graph_state: RequestGraphState | None = None
-    graph_contexts: dict[str, FluxSparseAttentionContext] = {}
+    variant_graphs: dict[tuple[Any, ...], RequestGraphState] = {}
+    graph_contexts: dict[Any, FluxSparseAttentionContext] = {}
     template = None
     dense_template = None
     graph_mode = os.environ.get("SPARSEEDIT_TRACK_A_GRAPH_MODE", "v4")
@@ -925,7 +965,8 @@ def _diffuse_sparseedit_paper_original(
         raise ValueError("Track A online Joint-CFG uses the v4 graph mode")
     template_hit = False
     template_binding_seconds = 0.0
-    request_replays_before: dict[str, int] = {}
+    request_replays_before: dict[Any, int] = {}
+    active_runners_before: set[Any] = set()
 
     if variant != "graph_reuse" or graph_disabled_reason is not None:
         clear_template(pipeline)
@@ -980,6 +1021,10 @@ def _diffuse_sparseedit_paper_original(
             sparse_text_tokens,
             split_projection,
             pack_projection,
+            kernel_opt_mode,
+            tile_align_k,
+            pooled_bg_gate_threshold,
+            pooled_bg_max_active_ratio,
         )
         template, template_hit = acquire_template(
             pipeline, signature, capacity=config.sparseedit_template_capacity
@@ -1151,6 +1196,7 @@ def _diffuse_sparseedit_paper_original(
                 positive_specialized = template.positive_cache
                 negative_specialized = template.negative_cache
                 graph_state = template.graphs
+                variant_graphs = template.variant_graphs
                 graph_contexts = template.contexts
             else:
                 if not cfg_batched or paper_joint:
@@ -1188,6 +1234,7 @@ def _diffuse_sparseedit_paper_original(
                 template.positive_cache = positive_specialized
                 template.negative_cache = negative_specialized
                 template.graphs = graph_state
+                variant_graphs = template.variant_graphs
                 template.contexts = graph_contexts
             if graph_mode == "dual_graph":
                 if template.arena is None or condition_mode == "off" or deferred_condition or not position_reuse:
@@ -1202,6 +1249,15 @@ def _diffuse_sparseedit_paper_original(
                 ]
                 if branch is not None
             }
+            for vkey, vgs in variant_graphs.items():
+                for name, branch in (("positive", vgs.positive), ("negative", vgs.negative)):
+                    if branch is not None:
+                        request_replays_before[(vkey, name)] = branch.replay_count
+                        if branch.graph_active:
+                            active_runners_before.add((vkey, name))
+            for name, branch in (("positive", graph_state.positive), ("negative", graph_state.negative)):
+                if branch is not None and branch.graph_active:
+                    active_runners_before.add(("default", name))
         if paper_joint:
             cfg_plan.pool.reset_full()
 
@@ -1387,6 +1443,15 @@ def _diffuse_sparseedit_paper_original(
 
     pipeline.scheduler.set_begin_index(0)
     request_succeeded = False
+    pooled_bg_dirty = False
+    pooled_bg_stage2_entered = False
+    pooled_bg_pack_events: list[dict[str, Any]] = []
+    active_2x2_tile_frac: float | None = None
+    pooled_bg_gate_passed: bool | None = None
+    pooled_bg_active_steps = 0
+    pooled_bg_fallback_steps = 0
+    pooled_bg_stage2_full_kv_steps = 0
+    pooled_bg_n_kv_eff: int | None = None
     prewarm_done = startup_metadata is not None
     prewarm_metadata = startup_metadata
     profile_step_env = (os.environ.get("SPARSEEDIT_PROFILE_STEP") or "").strip()
@@ -1524,6 +1589,7 @@ def _diffuse_sparseedit_paper_original(
                             token_age_before=age_before,
                             velocity_history_length=len(velocity_history),
                             cache_backend="paper_budget" if paper_enabled else "online_anchor",
+                            graph_captured=False,
                             graph_replayed=False,
                             dense=False,
                             decision=decision,
@@ -1611,6 +1677,20 @@ def _diffuse_sparseedit_paper_original(
                         warmup_count += 1
                     elif refresh:
                         refresh_count += 1
+                    if kv_action == "store_full":
+                        if cfg_plan is not None:
+                            reset_pooled_bg_state(cfg_plan.joint_cache)
+                        reset_pooled_bg_state(positive_specialized)
+                        reset_pooled_bg_state(negative_specialized)
+                        if kernel_opt_mode == "fused_qk_pooled_bg":
+                            pooled_bg_dirty = True
+                        elif kernel_opt_mode == "two_stage_pooled_bg":
+                            if step < warmup:
+                                pooled_bg_dirty = True
+                                pooled_bg_stage2_entered = False
+                            else:
+                                pooled_bg_dirty = False
+                                pooled_bg_stage2_entered = True
                     if trace_step is not None and trace_step.phase != phase:
                         raise SparseTraceError(
                             f"stale mask replay at step {step}: trace phase {trace_step.phase!r} != {phase!r}"
@@ -1732,6 +1812,7 @@ def _diffuse_sparseedit_paper_original(
                     )
                 positive_output = negative_output = None
                 graph_replayed = False
+                graph_captured = False
                 use_graph = (
                     graph_state is not None
                     and kv_action == "update_active"
@@ -1787,6 +1868,7 @@ def _diffuse_sparseedit_paper_original(
                         contiguous_slice_commit=cadence is not None and generated_only,
                         split_projection=split_projection,
                         pack_projection=pack_projection,
+                        kernel_opt_mode=kernel_opt_mode,
                     )
                     negative_attention_context = (
                         FluxSparseAttentionContext(
@@ -1810,6 +1892,7 @@ def _diffuse_sparseedit_paper_original(
                             contiguous_slice_commit=cadence is not None and generated_only,
                             split_projection=split_projection,
                             pack_projection=pack_projection,
+                            kernel_opt_mode=kernel_opt_mode,
                         )
                         if do_true_cfg
                         else None
@@ -1898,6 +1981,126 @@ def _diffuse_sparseedit_paper_original(
                         ),
                     )
 
+                step_vkey: tuple[Any, ...] | None = None
+                step_graph_state = graph_state
+                if (
+                    kernel_opt_mode in ("fused_qk_pooled_bg", "two_stage_pooled_bg")
+                    and kv_action == "update_active"
+                    and specialized
+                ):
+                    target_caches = (
+                        [cfg_plan.joint_cache]
+                        if cfg_batched and cfg_plan is not None and cfg_plan.joint_cache is not None
+                        else [c for c in (positive_specialized, negative_specialized) if c is not None]
+                    )
+                    if pooled_bg_dirty and target_caches:
+                        layer_keys = (
+                            [("dual", i) for i in range(len(pipeline.transformer.transformer_blocks))]
+                            + [("single", i) for i in range(len(pipeline.transformer.single_transformer_blocks))]
+                        )
+                        if kernel_opt_mode == "two_stage_pooled_bg":
+                            pstate0 = ensure_pooled_bg_state(
+                                target_caches[0], grid_h=grid_height, grid_w=grid_width
+                            )
+                            active_2x2_tile_frac = pstate0.compute_active_2x2_tile_frac(image_indices)
+                            pooled_bg_gate_passed = (
+                                (ratio <= pooled_bg_max_active_ratio)
+                                and (active_2x2_tile_frac <= pooled_bg_gate_threshold)
+                            )
+                            if pooled_bg_gate_passed:
+                                pack_ms = 0.0
+                                for tc in target_caches:
+                                    pack_ms += ensure_pooled_bg_segment_inplace(
+                                        tc,
+                                        indices=image_indices,
+                                        priority=priority,
+                                        grid_h=grid_height,
+                                        grid_w=grid_width,
+                                        layer_keys=layer_keys,
+                                    )
+                                pooled_bg_n_kv_eff = int(pstate0.n_kv_eff)
+                                pooled_bg_pack_events.append(
+                                    {
+                                        "step": int(step),
+                                        "pack_ms": pack_ms,
+                                        "n_kv_eff": pooled_bg_n_kv_eff,
+                                        "active_2x2_tile_frac": active_2x2_tile_frac,
+                                    }
+                                )
+                            else:
+                                for tc in target_caches:
+                                    reset_pooled_bg_state(tc)
+                        else:
+                            pack_ms = 0.0
+                            for tc in target_caches:
+                                pack_ms += ensure_pooled_bg_segment_inplace(
+                                    tc,
+                                    indices=image_indices,
+                                    priority=priority,
+                                    grid_h=grid_height,
+                                    grid_w=grid_width,
+                                    layer_keys=layer_keys,
+                                )
+                            pstate0 = getattr(target_caches[0], "_pooled_bg_state", None)
+                            if pstate0 is not None:
+                                active_2x2_tile_frac = pstate0.last_tile_frac
+                                pooled_bg_gate_passed = True
+                                pooled_bg_n_kv_eff = int(pstate0.n_kv_eff)
+                            pooled_bg_pack_events.append(
+                                {
+                                    "step": int(step),
+                                    "pack_ms": pack_ms,
+                                    "n_kv_eff": pooled_bg_n_kv_eff,
+                                    "active_2x2_tile_frac": active_2x2_tile_frac,
+                                }
+                            )
+                        pooled_bg_dirty = False
+
+                    pstate_cur = getattr(target_caches[0], "_pooled_bg_state", None) if target_caches else None
+                    step_pooled_active = bool(pstate_cur is not None and pstate_cur.active)
+                    if step_pooled_active:
+                        pooled_bg_active_steps += 1
+                    elif kernel_opt_mode == "two_stage_pooled_bg":
+                        if pooled_bg_stage2_entered:
+                            pooled_bg_stage2_full_kv_steps += 1
+                        else:
+                            pooled_bg_fallback_steps += 1
+
+                    if step_pooled_active and use_graph and graph_state is not None:
+                        assert pstate_cur is not None
+                        step_vkey = ("pooled_bg", int(active_count), int(pstate_cur.n_kv_eff))
+                        step_graph_state = variant_graphs.get(step_vkey)
+                        if step_graph_state is None:
+                            pool_arg = graph_state.positive.shared_pool
+                            step_graph_state = RequestGraphState(
+                                positive=BranchSparseGraph(
+                                    "cfg_batched" if cfg_batched else "positive",
+                                    borrow_output=graph_mode != "v4",
+                                    allow_fallback=bool(config.sparseedit_graph_fallback),
+                                    warmup_trials=int(config.sparseedit_graph_warmup_trials),
+                                    shared_pool=pool_arg,
+                                ),
+                                negative=BranchSparseGraph(
+                                    "negative",
+                                    borrow_output=graph_mode != "v4",
+                                    allow_fallback=bool(config.sparseedit_graph_fallback),
+                                    warmup_trials=int(config.sparseedit_graph_warmup_trials),
+                                    shared_pool=pool_arg,
+                                )
+                                if do_true_cfg and not cfg_batched
+                                else None,
+                                allow_fallback=bool(config.sparseedit_graph_fallback),
+                            )
+                            if graph_disabled_reason is not None:
+                                step_graph_state.disable(graph_disabled_reason)
+                            variant_graphs[step_vkey] = step_graph_state
+                    elif use_graph and graph_state is not None:
+                        step_vkey = (
+                            "full_kv",
+                            int(active_count),
+                            int(text_token_count + count + reference_count),
+                        )
+
                 def run_branch(
                     branch: str,
                     attention_context: FluxSparseAttentionContext,
@@ -1935,7 +2138,8 @@ def _diffuse_sparseedit_paper_original(
                         ), False
                     if not runner.graph_active and runner.fallback_reason is None:
                         context_holder = attention_context
-                        graph_contexts[branch] = context_holder
+                        ctx_key = branch if step_vkey is None or step_vkey[0] == "full_kv" else f"{branch}:{step_vkey}"
+                        graph_contexts[ctx_key] = context_holder
                         kwargs = _branch_kwargs(branch, context_holder)
 
                         def closure() -> torch.Tensor:
@@ -1944,6 +2148,8 @@ def _diffuse_sparseedit_paper_original(
                         captured = runner.capture(closure, device=latents.device)
                         if not captured:
                             return pipeline.predict_noise(**kwargs), False
+                        nonlocal graph_captured
+                        graph_captured = True
                         return runner.replay(), True
                     if runner.graph_active:
                         return runner.replay(), True
@@ -1978,7 +2184,7 @@ def _diffuse_sparseedit_paper_original(
                     positive_rank = local_branch == "positive"
                     context = positive_attention_context if positive_rank else negative_attention_context
                     runner = (
-                        None if graph_state is None else graph_state.positive if positive_rank else graph_state.negative
+                        None if step_graph_state is None else step_graph_state.positive if positive_rank else step_graph_state.negative
                     )
                     local, graph_replayed = run_branch(local_branch, context, runner)
                     positive, negative = guidance_group.all_gather(
@@ -2007,6 +2213,7 @@ def _diffuse_sparseedit_paper_original(
                         active_text_tokens=text_prefix if not dense else None,
                         split_projection=split_projection,
                         pack_projection=pack_projection,
+                        kernel_opt_mode=kernel_opt_mode,
                         condition_view=condition_plan.view("batched")
                         if prepared_this_step
                         else None,
@@ -2014,7 +2221,7 @@ def _diffuse_sparseedit_paper_original(
                     batched_output, graph_replayed = run_branch(
                         "batched",
                         batched_context,
-                        graph_state.positive if graph_state is not None else None,
+                        step_graph_state.positive if step_graph_state is not None else None,
                     )
                     positive, negative = batched_output[0:1], batched_output[1:2]
                     positive_output, negative_output = positive, negative
@@ -2029,7 +2236,7 @@ def _diffuse_sparseedit_paper_original(
                     positive, positive_graph = run_branch(
                         "positive",
                         positive_attention_context,
-                        graph_state.positive if graph_state is not None else None,
+                        step_graph_state.positive if step_graph_state is not None else None,
                     )
                     positive_output = positive
                     if condition_preparation is not None:
@@ -2047,7 +2254,7 @@ def _diffuse_sparseedit_paper_original(
                         negative, negative_graph = run_branch(
                             "negative",
                             negative_attention_context,
-                            graph_state.negative if graph_state is not None else None,
+                            step_graph_state.negative if step_graph_state is not None else None,
                         )
                         negative_output = negative
                         if condition_preparation is not None:
@@ -2174,6 +2381,7 @@ def _diffuse_sparseedit_paper_original(
                             if positive_specialized is not None
                             else "baseline_clone"
                         ),
+                        graph_captured=graph_captured,
                         graph_replayed=graph_replayed,
                         dense=dense,
                         decision=decision,
@@ -2208,6 +2416,19 @@ def _diffuse_sparseedit_paper_original(
                             route_stats["forced_profile"] = forced_profile
                         old_k = active_count
                         selected_k = count * (1 if route_stats["profile"] == "aggressive" else 2) // 5
+                        if tile_align_k:
+                            max_k = (
+                                (2 * count) // 5
+                                if cfg_requested == "budget" and route_stats["profile"] != "aggressive"
+                                else None
+                            )
+                            selected_k = align_active_count(
+                                selected_k,
+                                0 if freeze_text else sparse_text_tokens,
+                                count,
+                                align=64,
+                                max_k=max_k,
+                            )
                         if paper_joint:
                             warmup_cfg_plan = cfg_plan
                             selected_binding_started = time.perf_counter()
@@ -2217,7 +2438,11 @@ def _diffuse_sparseedit_paper_original(
                             pipeline, template, selected_k, timesteps=timesteps, config=config,
                         )
                         plan, position_plan, condition_plan = template.plan, template.position_plan, template.condition_plan
-                        graph_state, graph_contexts = template.graphs, template.contexts
+                        graph_state, variant_graphs, graph_contexts = (
+                            template.graphs,
+                            template.variant_graphs,
+                            template.contexts,
+                        )
                         if paper_joint:
                             cfg_plan = template.cfg_plan
                             route_stats.update(
@@ -2245,6 +2470,16 @@ def _diffuse_sparseedit_paper_original(
                             (("positive", graph_state.positive), ("negative", graph_state.negative))
                             if runner is not None
                         }
+                        active_runners_before = set()
+                        for vkey, vgs in variant_graphs.items():
+                            for bname, runner in (("positive", vgs.positive), ("negative", vgs.negative)):
+                                if runner is not None:
+                                    request_replays_before[(vkey, bname)] = runner.replay_count
+                                    if runner.graph_active:
+                                        active_runners_before.add((vkey, bname))
+                        for bname, runner in (("positive", graph_state.positive), ("negative", graph_state.negative)):
+                            if runner is not None and runner.graph_active:
+                                active_runners_before.add(("default", bname))
                         route_stats.update(initial_K=old_k, K=selected_k, template_hit=template_hit)
                         if paper_budget is not None:
                             paper_budget.bind_profile(route_stats["profile"], warmup=warmup)
@@ -2449,7 +2684,70 @@ def _diffuse_sparseedit_paper_original(
             if graph_metadata is not None:
                 graph_metadata["cfg_execution"] = cfg_selected
                 graph_metadata["cfg_branches_per_replay"] = 2 if cfg_batched else 1
-            if template is not None and graph_metadata is not None:
+            if graph_metadata is not None and variant_graphs:
+                all_states = [("default", graph_state), *variant_graphs.items()]
+                merged_branches: dict[str, dict[str, Any]] = {}
+                variant_summary: dict[str, Any] = {}
+                for tag, gs in all_states:
+                    if gs is None:
+                        continue
+                    gs_meta = gs.metadata()
+                    tag_replays = 0
+                    for bname, bmeta in gs_meta["branches"].items():
+                        before_key = bname if tag == "default" else (tag, bname)
+                        before_cnt = request_replays_before.get(before_key, 0)
+                        delta = int(bmeta["replay_count"]) - int(before_cnt)
+                        tag_replays += delta
+                    variant_summary[str(tag)] = {
+                        "replays": tag_replays,
+                        "graph_active": bool(gs_meta["graph_active"]),
+                        "fallback": bool(gs_meta["fallback"]),
+                    }
+                for bname in tuple(graph_metadata["branches"].keys()):
+                    participating = []
+                    for tag, gs in all_states:
+                        if gs is None:
+                            continue
+                        runner = gs.positive if bname == "positive" else gs.negative
+                        if runner is None:
+                            continue
+                        before_key = bname if tag == "default" else (tag, bname)
+                        delta = int(runner.replay_count) - int(request_replays_before.get(before_key, 0))
+                        if delta > 0 or runner.fallback_reason is not None:
+                            participating.append((tag, runner, delta))
+                    if not participating:
+                        runner = graph_state.positive if bname == "positive" else graph_state.negative
+                        if runner is not None:
+                            participating.append(("default", runner, 0))
+                    replays_total = sum(d for _, _, d in participating)
+                    new_caps = [r for tag, r, _ in participating if (tag, bname) not in active_runners_before]
+                    base_meta = participating[0][1].metadata()
+                    base_meta["replay_count"] = replays_total
+                    base_meta["graph_active"] = all(r.graph_active for _, r, _ in participating)
+                    base_meta["warmup_trials"] = sum(int(r.warmup_calls) for r in new_caps)
+                    base_meta["capture_trials"] = sum(int(r.capture_calls) for r in new_caps)
+                    base_meta["capture_seconds"] = float(sum(r.capture_seconds for r in new_caps))
+                    base_meta["warmup_seconds"] = float(sum(r.warmup_seconds for r in new_caps))
+                    base_meta["preparation_seconds"] = float(sum(r.preparation_seconds for r in new_caps))
+                    base_meta["fallback"] = next((r.fallback_reason for _, r, _ in participating if r.fallback_reason), None)
+                    base_meta["eager_fallback"] = bool(base_meta["fallback"] is not None and not base_meta["graph_active"])
+                    merged_branches[bname] = base_meta
+                graph_metadata["branches"] = merged_branches
+                graph_metadata["graph_active"] = all(b["graph_active"] for b in merged_branches.values())
+                graph_metadata["replay_counts"] = {n: b["replay_count"] for n, b in merged_branches.items()}
+                graph_metadata["total_replays"] = sum(graph_metadata["replay_counts"].values())
+                graph_metadata["fallback"] = any(b["fallback"] for b in merged_branches.values())
+                graph_metadata["variant_graphs"] = variant_summary
+                if template is not None:
+                    graph_metadata["template_reuse"] = {
+                        "cache_hit": template_hit,
+                        "request_number": template.requests + 1,
+                        "binding_host_seconds": template_binding_seconds,
+                        "persistent_between_requests": True,
+                        "prewarm": prewarm_metadata,
+                        "pool": template_pool_metadata(pipeline),
+                    }
+            elif template is not None and graph_metadata is not None:
                 for name, branch in graph_metadata["branches"].items():
                     branch["replay_count"] -= request_replays_before.get(name, 0)
                     if template_hit:
@@ -2532,6 +2830,10 @@ def _diffuse_sparseedit_paper_original(
         finally:
             if graph_state is not None and template is None:
                 release_resource(graph_state.close)
+            if template is None:
+                for vgs in variant_graphs.values():
+                    release_resource(vgs.close)
+                variant_graphs.clear()
             if plan is not None and template is None:
                 release_resource(plan.release)
             if positive_specialized is not None and template is None:
@@ -2658,6 +2960,8 @@ def _diffuse_sparseedit_paper_original(
             record["velocity_history_length"] = item.velocity_history_length
         if item.graph_replayed:
             record["graph_replayed"] = True
+        if item.graph_captured:
+            record["graph_captured"] = True
         records.append(record)
 
     trace_payload = None
@@ -2707,6 +3011,7 @@ def _diffuse_sparseedit_paper_original(
         if collect_audit
         else "not_collected",
         "step_forward_device_seconds": step_forward_device,
+        "capture_step_indices": [r["step"] for r in records if r.get("graph_captured")],
         "reuse_device_seconds": [
             _event_elapsed(start, end) for start, end in reuse_events
         ],
@@ -2722,6 +3027,9 @@ def _diffuse_sparseedit_paper_original(
         ),
         "native_euler_dt": online_dt_metadata if online_enabled else None,
         "selection_device_seconds": selection_device,
+        "kernel_opt_mode": kernel_opt_mode,
+        "tile_align_k": tile_align_k,
+        "pooled_bg_pack_events": pooled_bg_pack_events,
         "collection": "deferred_after_denoising"
         if defer_diagnostics
         else "per_step_diagnostics",
@@ -2946,9 +3254,22 @@ def _diffuse_sparseedit_paper_original(
                 if positive_specialized is not None
                 else "baseline_clone"
             ),
-            "actual_backends": sorted(positive_specialized.backends)
-            if positive_specialized is not None
-            else [],
+            "actual_backends": sorted(
+                (positive_specialized.backends if positive_specialized is not None else set())
+                | (
+                    cfg_plan.joint_cache.backends
+                    if cfg_plan is not None and cfg_plan.joint_cache is not None
+                    else set()
+                )
+            ),
+            "kernel_opt_mode": kernel_opt_mode,
+            "tile_align_k": tile_align_k,
+            "active_2x2_tile_frac": active_2x2_tile_frac,
+            "pooled_bg_gate_passed": pooled_bg_gate_passed,
+            "pooled_bg_active_steps": pooled_bg_active_steps,
+            "pooled_bg_fallback_steps": pooled_bg_fallback_steps,
+            "pooled_bg_stage2_full_kv_steps": pooled_bg_stage2_full_kv_steps,
+            "pooled_bg_n_kv_eff": pooled_bg_n_kv_eff,
             "operated_rows": int(positive_specialized.operated_rows)
             if positive_specialized is not None
             else None,

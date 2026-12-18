@@ -106,6 +106,13 @@ STAGES = {
                 {"key": f"qwen-attention-{side}", "model": "qwen", "resolution": side}
                 for side in (768, 1024)
             ]},
+    "H12": {"models": ["flux"], "resolutions": [768, 1024, 1536],
+            "shards": [
+                {"key": "flux-spatial-microbench", "model": "flux", "resolution": 1024},
+                {"key": "flux-spatial-768", "model": "flux", "resolution": 768},
+                {"key": "flux-spatial-1024", "model": "flux", "resolution": 1024},
+                {"key": "flux-spatial-1536", "model": "flux", "resolution": 1536},
+            ]},
 }
 DEFAULT_MODELS = {
     "qwen": "/data7/homie/models/Qwen-Image-Edit",
@@ -350,7 +357,7 @@ def run(args, stages, plan, assets):
                 with log_path.open("x") as log:
                     cmd = [sys.executable, "-u", str(HERE / "run_stage.py"), stage,
                            "--output", str(out), "--mode", args.run_mode]
-                    if stage in ("H6", "H8", "H9", "H10", "H11"):
+                    if stage in ("H6", "H8", "H9", "H10", "H11", "H12"):
                         cmd.extend((
                             "--qwen-model", str(Path(plan["model_paths"]["qwen"]).resolve()),
                             "--flux-model", str(Path(plan["model_paths"]["flux"]).resolve()),

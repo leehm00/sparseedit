@@ -2946,7 +2946,7 @@ def _infer_track_h_row_model(st: str, row: dict[str, Any]) -> str:
     """Infer canonical model from stage and relative row fields (ignoring absolute run path)."""
     if st == "H1":
         return "Qwen-Image-Edit"
-    if st in ("H2", "H7"):
+    if st in ("H2", "H7", "H12"):
         return "FLUX.1 Kontext Dev"
     if st == "H3":
         return "LongCat-Image-Edit"
@@ -3009,7 +3009,7 @@ def _parse_schema_d_track_h(
 ) -> list[CandidateConfig]:
     """Parse Track H v5 / H8 / H9 runs (H1, H2, H3, H6, H7, H8, H9) into CandidateConfigs."""
     stage_requests: list[tuple[str, Path, list[dict[str, Any]]]] = []
-    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10", "H11"):
+    for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10", "H11", "H12"):
         stage_dir = run_dir / stage
         if not stage_dir.is_dir():
             continue
@@ -3957,7 +3957,9 @@ def render_markdown_report(
                 else "## 4. Track H v5 / H8 Frozen CLIP Summary"
             )
         )
-        if any(g.config_id.startswith("H11|") for g in th_scored):
+        if any(g.config_id.startswith("H12|") for g in th_scored):
+            sec4_title = "## 4. Track H through H12 Frozen CLIP Summary"
+        elif any(g.config_id.startswith("H11|") for g in th_scored):
             sec4_title = "## 4. Track H through H11 Frozen CLIP Summary"
         lines.append(f"\n{sec4_title}\n")
         th_rows: list[list[str]] = []

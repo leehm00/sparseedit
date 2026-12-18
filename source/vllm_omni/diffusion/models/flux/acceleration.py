@@ -236,6 +236,10 @@ class FluxKontextAccelerationConfig:
     sparseedit_request_position_reuse: bool = False
     sparseedit_profile_directory: str = ""
     sparseedit_profile_step: int = 10
+    sparseedit_kernel_opt_mode: str = "off"
+    sparseedit_tile_align_k: bool = False
+    sparseedit_pooled_bg_gate_threshold: float = 0.45
+    sparseedit_pooled_bg_max_active_ratio: float = 0.25
 
     def __post_init__(self) -> None:
         cap = self.sparseedit_active_text_tokens
@@ -558,6 +562,13 @@ class FluxKontextAccelerationConfig:
                 raise ValueError("reference INT8 KV requires rotated graph_reuse and serial CFG")
             if self.sparseedit_cfg_min_query_rows < 1:
                 raise ValueError("sparseedit_cfg_min_query_rows must be positive")
+            if self.sparseedit_kernel_opt_mode not in {
+                "off",
+                "fused_qk",
+                "fused_qk_pooled_bg",
+                "two_stage_pooled_bg",
+            }:
+                raise ValueError("unsupported sparseedit_kernel_opt_mode")
             if self.sparseedit_cfg_execution != "serial" and not (
                 self.sparseedit_runtime_variant in {"transformed", "graph_reuse"}
                 and self.sparseedit_layer_fusion
@@ -1017,6 +1028,18 @@ class FluxKontextAccelerationConfig:
                 resolved("sparseedit_profile_directory", "") or ""
             ),
             sparseedit_profile_step=int(resolved("sparseedit_profile_step", 10)),
+            sparseedit_kernel_opt_mode=str(
+                resolved("sparseedit_kernel_opt_mode", "off")
+            ),
+            sparseedit_tile_align_k=bool(
+                resolved("sparseedit_tile_align_k", False)
+            ),
+            sparseedit_pooled_bg_gate_threshold=float(
+                resolved("sparseedit_pooled_bg_gate_threshold", 0.45)
+            ),
+            sparseedit_pooled_bg_max_active_ratio=float(
+                resolved("sparseedit_pooled_bg_max_active_ratio", 0.25)
+            ),
         )
 
     @property
@@ -1200,6 +1223,7 @@ class FluxSparseAttentionContext:
     active_text_tokens: int | None = None
     split_projection: bool = False
     pack_projection: bool = False
+    kernel_opt_mode: str | None = None
     layer_condition: torch.Tensor | None = field(default=None, init=False)
     stream: FluxStream | None = field(default=None, init=False)
     layer_index: int | None = field(default=None, init=False)

@@ -591,10 +591,12 @@ def run_flux_case(
     metadata = result["runtime_metadata"]
     write(target / "execution.json", metadata)
     wall = result["request_wall_seconds"] * 1000
+    encoder_residency_ok = True
     if "encoder_residency" in metadata:
         ledger = metadata["encoder_residency"]
         if ledger["mode"] != "resident" or not ledger["encoder_cuda_resident_during_denoise"]:
             raise ValueError("FLUX encoders left CUDA residency")
+        encoder_residency_ok = True
     measured_memory = metadata.get("complete_request_peak_memory", {})
     memory = dict(
         peak_allocated_bytes=measured_memory.get("max_memory_allocated"),
@@ -612,16 +614,30 @@ def run_flux_case(
             "sparse_steps": 0,
             "reuse_steps": 0,
             "dense_graph_captured": bool(dg.get("request_captured")),
+            "wall_ms": wall,
+            "encoder_residency_ok": encoder_residency_ok,
             **memory,
         }, metadata
     if arm == "dense" or method == "dense":
         if metadata["summary"]["dense_steps"] != 28:
             raise ValueError("FLUX Dense omitted full steps")
-        return wall, {"full_steps": 28, "sparse_steps": 0, "reuse_steps": 0, **memory}, metadata
+        dense_timing = metadata.get("timing") or {}
+        denoise_s = dense_timing.get("denoise_device_seconds")
+        if denoise_s is None:
+            denoise_s = dense_timing.get("denoise_wall_seconds")
+        return wall, {
+            "full_steps": 28,
+            "sparse_steps": 0,
+            "reuse_steps": 0,
+            "wall_ms": wall,
+            "denoise_ms": (1000.0 * float(denoise_s)) if denoise_s is not None else None,
+            "encoder_residency_ok": encoder_residency_ok,
+            **memory,
+        }, metadata
     steps = metadata["step_records"]
     actions = ["reuse" if not row["transformer_computed"] else "sparse" if row["is_sparse_step"]
                else "full" for row in steps]
-    if arm.startswith("online"):
+    if arm.startswith("online") or "online" in arm:
         write(target / "trace.json", {"steps": [
             {"action": action, "indices": row.get("indices") or []}
             for action, row in zip(actions, steps, strict=True)
@@ -633,10 +649,23 @@ def run_flux_case(
     values = [1000 * val for val in timing["step_forward_device_seconds"]]
     cfg = metadata["run_config"]
     graph = cfg.get("graph")
+    summary_meta = metadata.get("summary") or {}
     if not capture_steps and isinstance(graph, dict) and any(
         branch.get("warmup_trials") for branch in (graph.get("branches") or {}).values()
     ) and "sparse" in actions:
         capture_steps = {actions.index("sparse")}
+        total_trials = sum(
+            int(branch.get("warmup_trials") or 0)
+            for branch in (graph.get("branches") or {}).values()
+        )
+        if (
+            graph.get("variant_graphs")
+            and summary_meta.get("kernel_opt_mode") == "two_stage_pooled_bg"
+            and int(summary_meta.get("pooled_bg_stage2_full_kv_steps") or 0) > 0
+            and total_trials >= 4
+            and "sparse" in actions[24:]
+        ):
+            capture_steps.add(24 + actions[24:].index("sparse"))
     stats = native_stats(metadata, actions, values, capture_steps=capture_steps)
     stats.update(memory)
     if trace:
@@ -646,17 +675,19 @@ def run_flux_case(
         ]:
             raise ValueError("FLUX fixed trace changed")
     if batched_check:
-        if graph["cfg_execution"] != "batched" or graph["total_replays"] != stats["sparse_steps"]:
+        if not isinstance(graph, dict):
+            raise ValueError("FLUX Joint-CFG graph metadata is missing")
+        if graph.get("cfg_execution") != "batched" or graph.get("total_replays") != stats["sparse_steps"]:
             raise ValueError(
-                f"FLUX Joint-CFG graph scope differs: cfg={graph['cfg_execution']!r}, "
-                f"total_replays={graph['total_replays']}, sparse_steps={stats['sparse_steps']}"
+                f"FLUX Joint-CFG graph scope differs: cfg={graph.get('cfg_execution')!r}, "
+                f"total_replays={graph.get('total_replays')}, sparse_steps={stats['sparse_steps']}"
             )
         if not cfg["single_stream_pack_projection"]:
             raise ValueError("FLUX graph did not use pack_projection")
         if cfg["cfg_execution_plan"]["kv_allocation"] != "shared_B2_base_with_disjoint_serial_views":
             raise ValueError("FLUX did not bind both CFG branches to the shared cache")
-        branches = tuple(graph["branches"].values())
-        if not graph["template_reuse"]["pool"]["shared_graph_pool"]:
+        pool_meta = ((graph.get("template_reuse") or {}).get("pool") or {})
+        if not pool_meta.get("shared_graph_pool"):
             raise ValueError("FLUX did not bind the shared graph pool")
     if batched_check or (isinstance(graph, dict) and graph.get("branches")):
         branches = tuple(graph["branches"].values())
@@ -685,6 +716,36 @@ def run_flux_case(
             text_tokens=cfg["active_text_prefix"]["full_text_tokens"],
             active_text_tokens=cfg["active_text_prefix"]["sparse_text_tokens"],
         )
+    by_step_ms = dict(zip((i for i, action in enumerate(actions) if action != "reuse"), values))
+    stage1_steps = [
+        by_step_ms[s]
+        for s in range(min(23, len(actions)))
+        if actions[s] == "sparse" and s not in capture_steps and s in by_step_ms
+    ]
+    stage2_steps = [
+        by_step_ms[s]
+        for s in range(24, len(actions))
+        if actions[s] == "sparse" and s not in capture_steps and s in by_step_ms
+    ]
+    denoise_s = timing.get("denoise_device_seconds")
+    if denoise_s is None:
+        denoise_s = timing.get("denoise_wall_seconds")
+    stats.update(
+        wall_ms=wall,
+        denoise_ms=(1000.0 * float(denoise_s)) if denoise_s is not None else None,
+        stage1_steady_step_ms=mean(stage1_steps) if stage1_steps else None,
+        stage2_steady_step_ms=mean(stage2_steps) if stage2_steps else None,
+        kernel_opt_mode=summary_meta.get("kernel_opt_mode", "off"),
+        tile_align_k=bool(summary_meta.get("tile_align_k", False)),
+        active_2x2_tile_frac=summary_meta.get("active_2x2_tile_frac"),
+        pooled_bg_gate_passed=summary_meta.get("pooled_bg_gate_passed"),
+        pooled_bg_active_steps=int(summary_meta.get("pooled_bg_active_steps") or 0),
+        pooled_bg_fallback_steps=int(summary_meta.get("pooled_bg_fallback_steps") or 0),
+        pooled_bg_stage2_full_kv_steps=int(summary_meta.get("pooled_bg_stage2_full_kv_steps") or 0),
+        pooled_bg_n_kv_eff=summary_meta.get("pooled_bg_n_kv_eff"),
+        actual_backends=list(summary_meta.get("actual_backends") or ()),
+        encoder_residency_ok=encoder_residency_ok,
+    )
     return wall, stats, metadata
 
 
@@ -962,6 +1023,10 @@ def _execute_shard(stage, shard_key, out, model_path, formal):
         from h11_qwen_attention import execute_h11
 
         return execute_h11(shard_key, out, model_path, formal)
+    if stage == "H12":
+        from h12_spatial_kernels import execute_h12
+
+        return execute_h12(shard_key, out, model_path, formal)
     from h10_unified_h20 import execute_h10
 
     return execute_h10(shard_key, out, model_path, formal)

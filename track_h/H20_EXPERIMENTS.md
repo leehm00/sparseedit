@@ -102,6 +102,53 @@ and H11 for Qwen. The detailed stage summary also reports the median of
 individual speedups. Fixed-trace comparisons to historical Dense may span
 physical H20 cards. Use them as diagnostics.
 
+## Recommended ACM MM 2027 Minimal Unified-H20 Run (~6–10 min)
+
+Since the 3-model `N=48` Table 1 quality & baseline evaluations (`H1–H9`) are already complete, the remaining H20 evaluation only needs the zero-approximation Stage `H12` closure run (`SPARSEEDIT_H12_INCLUDE_POOLED_BG=0`, `SPARSEEDIT_H12_MICROBENCH_MODE=zero_approx`: `flux-spatial-microbench` with standalone 57-layer `fused_qk` + parity + `CUDNN_ATTENTION` + 57-layer `1x` shared-plan vs `57x` per-layer prep, `flux-spatial-1024` `n=6` `pad64`, and `flux-spatial-1536` `n=3` local `pad64`):
+
+```bash
+# 1. Dry-run verification on CPU
+bash track_h/run_h20_acmmm.sh --dry-run --check-inputs
+
+# 2. Run the minimal ACM MM H20 workload (multi-GPU or single --gpu 0)
+bash track_h/run_h20_acmmm.sh --gpus "$CUDA_VISIBLE_DEVICES"
+# Optional: skip duplicate dense baseline at 1536px if already measured in H2
+bash track_h/run_h20_acmmm.sh --gpus "$CUDA_VISIBLE_DEVICES" --skip-1536-dense
+
+# 3. Offline scoring & compact summary
+bash track_h/score_h20_spatial.sh "$RUN_NEW" --quality
+python3 scripts/summarize_h20_run.py "$RUN_NEW"
+```
+
+## Stage H12: FLUX Spatial Kernels + Structural-to-System Coupling (Full / Custom)
+
+Stage `H12` evaluates Triton fused QK RMSNorm/RoPE/KV-scatter (`fused_qk`),
+tile-aligned `K` (`tile_align_k`), and optional concentration-gated in-place 2x2
+background KV pooling (`two_stage_pooled_bg`, disabled when `SPARSEEDIT_H12_INCLUDE_POOLED_BG=0`) across four shards:
+
+| Shard | Coverage |
+|---|---|
+| `flux-spatial-microbench` | H20 SM90 57-layer Joint-CFG (`B=2, H=24, D=128, BF16`, CUDA Graph) microbenchmark (`fused_qk` standalone + `verify_numerical_parity`, `FLASH_ATTENTION` vs Hopper `CUDNN_ATTENTION`, 57-layer `1x` shared-plan vs `57x` per-layer prep, and in `"full"` mode optional `_CacheArena` VRAM/parity verifier across 6 morphologies) |
+| `flux-spatial-768` | Real `FLUX.1-Kontext-dev` 768px (`N=48` formal / `cal3` non-formal): `dense`, `base_k460`, `fused_qk_k448` (plus optional `two_stage_pooled_bg_*`) |
+| `flux-spatial-1024` | Real `FLUX.1-Kontext-dev` 1024px (`N=48` formal / `SPARSEEDIT_H12_COHORT_PROFILE=acmmm_minimal` `n=6` / `cal3` non-formal): `dense`, `pad64` (`K=819->832`) and optional `pack` (`SPARSEEDIT_H12_LAYOUTS=pad64` to run `pad64` only) |
+| `flux-spatial-1536` | Real `FLUX.1-Kontext-dev` 1536px (`pad64`, balanced `n=12` or `acmmm_minimal` `n=3` local edits / `SPARSEEDIT_H12_1536_CASES`, `SPARSEEDIT_H12_1536_INCLUDE_DENSE=0` to omit `dense`): `dense`, `base_k1843`, `fused_qk_k1856` (plus optional `two_stage_pooled_bg_k1856`) |
+
+```bash
+# Dry-run plan check (CPU)
+bash track_h/run_h20_spatial.sh --dry-run --check-inputs
+
+# Full H20 formal run (single or multi-GPU pool; H5 NCU is off by default unless --ncu is passed)
+bash track_h/run_h20_spatial.sh --gpus "$CUDA_VISIBLE_DEVICES" --formal
+
+# Single-GPU local/H20 debug or subset run
+bash track_h/run_h20_spatial.sh --gpu 0 --shards flux-spatial-768 --cal3
+SPARSEEDIT_H12_CASES=4 SPARSEEDIT_H12_1536_CASES=4 bash track_h/run_h20_spatial.sh --gpu 0 --formal
+
+# Offline scoring
+bash track_h/score_h20_spatial.sh "$RUN_NEW"
+CUDA_VISIBLE_DEVICES=0 bash track_h/score_h20_spatial.sh "$RUN_NEW" --quality
+```
+
 H4 predicts request time conditional on observed actions using same-stage,
 same-UUID calibration. D3 uses its own disjoint calibration to select the
 lowest estimated session cost at each horizon. The estimate adds median

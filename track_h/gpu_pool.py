@@ -61,6 +61,10 @@ WORKLOAD_PRIORITY = {
     "H10-regret-grid-flux-768": 51,
     "H11-qwen-attention-1024": 52,
     "H11-qwen-attention-768": 53,
+    "H12-flux-spatial-1024": 54,
+    "H12-flux-spatial-1536": 55,
+    "H12-flux-spatial-768": 56,
+    "H12-flux-spatial-microbench": 57,
 }
 
 

@@ -135,6 +135,7 @@ class SparseForwardTemplate:
     positive_cache: Any = None
     negative_cache: Any = None
     graphs: Any = None
+    variant_graphs: dict[tuple[Any, ...], Any] = field(default_factory=dict)
     full_img_ids: torch.Tensor | None = None
     contexts: dict = field(default_factory=dict)
     in_use: bool = False
@@ -171,6 +172,11 @@ class SparseForwardTemplate:
                 self.arena.clear_dense_template()
             self.close()
 
+    def iter_graph_states(self):
+        if self.graphs is not None:
+            yield self.graphs
+        yield from self.variant_graphs.values()
+
     def close(self) -> None:
         if self.closed:
             return
@@ -190,6 +196,9 @@ class SparseForwardTemplate:
 
         if self.graphs is not None:
             release(self.graphs.close)
+        for vgraph in self.variant_graphs.values():
+            release(vgraph.close)
+        self.variant_graphs.clear()
         if self.plan is not None:
             release(self.plan.release)
         if self.arena is not None:
@@ -266,8 +275,8 @@ class _TemplatePool:
         if not any(
             runner is not None and runner.graph_active
             for template in self.templates.values()
-            if template.graphs is not None
-            for runner in (template.graphs.positive, template.graphs.negative)
+            for graph_state in template.iter_graph_states()
+            for runner in (graph_state.positive, graph_state.negative)
         ):
             self.graph_pool = torch.cuda.graph_pool_handle()
         return self.graph_pool

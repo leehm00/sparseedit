@@ -419,6 +419,12 @@ class SpecializedKVCache:
 
     def clear(self) -> None:
         self.layers.clear()
+        pooled_state = getattr(self, "_pooled_bg_state", None)
+        if pooled_state is not None:
+            release = getattr(pooled_state, "release", None)
+            if release is not None:
+                release()
+            self._pooled_bg_state = None
 
     def release(self) -> None:
         self.clear()

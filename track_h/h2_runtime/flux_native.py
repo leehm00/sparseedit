@@ -189,6 +189,8 @@ def native_worker(
     profile=False, route=False, session="off", cache_backend=None, cache_config=None, source_root=None,
     encoder_residency="resident", stage_memory=False, attention_backend=None,
     profile_step=None, profile_dir=None, ncu_step=None,
+    kernel_opt_mode=None, tile_align_k=None,
+    pooled_bg_gate_threshold=None, pooled_bg_max_active_ratio=None,
 ):
     """Keep the proven BF16, all-resident native worker on the inherited GPU."""
     verify_gpu(gpu_uuid, allow_self=True)
@@ -226,6 +228,14 @@ def native_worker(
         "SPARSEEDIT_FLUX_ENCODER_RESIDENCY": encoder_residency,
         "SPARSEEDIT_FLUX_STAGE_MEMORY": str(int(stage_memory)),
     }
+    if kernel_opt_mode is not None:
+        env["SPARSEEDIT_KERNEL_OPT_MODE"] = str(kernel_opt_mode)
+    if tile_align_k is not None:
+        env["SPARSEEDIT_TILE_ALIGN_K"] = str(int(bool(tile_align_k)))
+    if pooled_bg_gate_threshold is not None:
+        env["SPARSEEDIT_POOLED_BG_GATE_THRESHOLD"] = str(float(pooled_bg_gate_threshold))
+    if pooled_bg_max_active_ratio is not None:
+        env["SPARSEEDIT_POOLED_BG_MAX_ACTIVE_RATIO"] = str(float(pooled_bg_max_active_ratio))
     if attention_backend is not None:
         env["DIFFUSION_ATTENTION_BACKEND"] = str(attention_backend)
         env["VLLM_OMNI_ATTENTION_BACKEND"] = str(attention_backend)

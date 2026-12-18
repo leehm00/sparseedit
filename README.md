@@ -4,7 +4,20 @@ Track H runs one model at a time on one 96 GB NVIDIA H20. The launcher holds the
 physical GPU UUID lock while each BF16 transformer, VAE and text encoder stays
 resident for its stage.
 
-## H20 paper experiments
+## H20 ACM MM 2027 Minimal Unified-H20 Run (~6–10 min, Recommended)
+
+For an intranet server with existing `H1–H9` Table 1 runs already completed, run only the zero-approximation Stage `H12` closure workload (`flux-spatial-microbench` in `zero_approx` mode: standalone 57-layer `fused_qk` + parity, Hopper `CUDNN_ATTENTION`, and 57-layer `1x` shared-plan vs `57x` per-layer prep; plus `1024px n=6 pad64` and `1536px n=3 local pad64` without pooling):
+
+```bash
+bash track_h/run_h20_acmmm.sh --gpus 0,1,2 --dry-run --check-inputs
+bash track_h/run_h20_acmmm.sh --gpus 0,1,2 --skip-1536-dense
+bash track_h/score_h20_spatial.sh "$RUN_NEW" --quality
+python3 scripts/summarize_h20_run.py "$RUN_NEW"
+```
+
+See [H20 experiment and scoring guide](track_h/H20_EXPERIMENTS.md) for `--skip-1536-dense`, full `run_h20_spatial.sh` controls, and legacy `run_h20_closure.sh` options.
+
+## H20 paper experiments (Legacy / Full Closure)
 
 For a checkout with H1–H8 and the first H9 run already available, follow the
 [H20 experiment and scoring guide](track_h/H20_EXPERIMENTS.md). The command
@@ -83,6 +96,7 @@ Transformers 5.5.3, and CUDA PyTorch with
 | H5 | Optional `--ncu` measurement of DRAM read/write and Tensor Core/SM utilization for Qwen direct and varlen at the same steady sparse step. The stage records skipped status when hardware counters are unavailable. |
 | H6 | Named shards (`qwen-768`, `flux-768`, `flux-1024`): Qwen C1 trajectory consistency diagnostics, FLUX 7-step cumulative breakdown, same-graph 2x2 (`raw/ready` x `per-layer/shared`), role boundary & refresh ablations, 12-request 3-budget alternating session policies, and isolated `paper_selector` + `SpecializedExecutionPlan` microbenchmark. |
 | H7 | Named shards (`teacache-toca-768`, `ras-regione-768`, `routing-768`): matched FLUX 768px external baselines (TeaCache, ToCa, true-CFG RAS, true-CFG RegionE) and K-only vs Joint K+B routing controls (`cal3`-calibrated `k_mid` and deterministic assignment) over the 9-source cohort (`cal3` + `independent`, 1 rep). |
+| H12 | Named shards (`flux-spatial-microbench`, `flux-spatial-768`, `flux-spatial-1024`, `flux-spatial-1536`): FLUX SM90 57-layer Joint-CFG spatial microbenchmark and end-to-end `fused_qk`, `tile_align_k`, and concentration-gated `two_stage_pooled_bg` runs. Launch with `bash track_h/run_h20_spatial.sh --formal` (H5 NCU off by default unless `--ncu` is passed) and score offline with `bash track_h/score_h20_spatial.sh <run_dir>`. |
 
 The default model directories under `/data7/homie/models` are `Qwen-Image-Edit`,
 `FLUX.1-Kontext-dev`, and `LongCat-Image-Edit`. Use `--qwen-model`, `--flux-model`,

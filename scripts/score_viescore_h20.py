@@ -1009,7 +1009,9 @@ def render_viescore_markdown(
             if has_h10
             else "\n## 3. Track H v5 / H8 / H9 VIEScore Summary\n"
         )
-        if any(g.config_id.startswith("H11|") for g in th_groups):
+        if any(g.config_id.startswith("H12|") for g in th_groups):
+            sec3_title = "\n## 3. Track H through H12 VIEScore Summary\n"
+        elif any(g.config_id.startswith("H11|") for g in th_groups):
             sec3_title = "\n## 3. Track H through H11 VIEScore Summary\n"
         lines.append(sec3_title)
 

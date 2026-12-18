@@ -60,7 +60,7 @@ def _md_table(headers: list[str], rows: list[list[str]]) -> str:
 def _infer_row_model(stage: str, row: dict[str, Any]) -> str:
     if stage in ("H1", "H11"):
         return "qwen"
-    if stage in ("H2", "H7"):
+    if stage in ("H2", "H7", "H12"):
         return "flux"
     if stage == "H3":
         return "longcat"
@@ -93,12 +93,13 @@ def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
     stage_rows: dict[str, dict[tuple, dict[str, Any]]] = defaultdict(dict)
     sessions_by_stage: dict[str, list[dict[str, Any]]] = defaultdict(list)
     h10_artifacts: dict[str, dict[str, Any]] = {}
+    h12_artifacts: dict[str, dict[str, Any]] = {}
     attention = {}
 
     for rdir in run_dirs:
         if not rdir.is_dir():
             continue
-        for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10", "H11"):
+        for stage in ("H1", "H2", "H3", "H6", "H7", "H8", "H9", "H10", "H11", "H12"):
             sdir = rdir / stage
             if not sdir.is_dir():
                 continue
@@ -162,6 +163,14 @@ def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
                     for fpath in sorted(sdir.glob(f"shards/*/{fname}")):
                         key = f"{fpath.parent.name}/{fname}"
                         h10_artifacts[key] = _read_json(fpath)
+            if stage == "H12":
+                for fpath in sorted(sdir.glob("shards/*/summary.json")):
+                    h12_artifacts[fpath.parent.name] = _read_json(fpath)
+                top_sum = sdir / "summary.json"
+                if top_sum.is_file() and not h12_artifacts:
+                    data = _read_json(top_sum)
+                    if isinstance(data, dict):
+                        h12_artifacts.update(data)
 
     all_rows_by_stage = {st: list(mapping.values()) for st, mapping in stage_rows.items()}
     return {
@@ -169,6 +178,7 @@ def load_merged_runs(run_dirs: list[Path]) -> dict[str, Any]:
         "stages": all_rows_by_stage,
         "sessions": dict(sessions_by_stage),
         "h10_artifacts": h10_artifacts,
+        "h12_artifacts": h12_artifacts,
         "attention": attention,
     }
 
@@ -532,6 +542,102 @@ def _group_by(items: list[dict[str, Any]], key_fn) -> dict[Any, list[dict[str, A
     return dict(groups)
 
 
+def compute_h12_spatial_tables(
+    merged: dict[str, Any],
+    issues: list[str] | None = None,
+) -> dict[str, Any]:
+    """Summarize H12 FLUX spatial kernel E2E requests and SM90 microbenchmark tables."""
+    h12_rows = merged["stages"].get("H12", [])
+    h2_dense = [r for r in merged["stages"].get("H2", []) if r.get("arm") == "dense"]
+    dense_map = _dense_lookup_by_case(h2_dense + h12_rows)
+    grouped: dict[tuple[int, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in h12_rows:
+        grouped[(int(row.get("resolution") or 0), str(row.get("split") or ""), str(row.get("arm") or ""))].append(row)
+
+    requests_summary: list[dict[str, Any]] = []
+    for (res, split, arm), grp in sorted(grouped.items()):
+        try:
+            gpu_uuid = same_device(grp)
+        except (ValueError, KeyError) as exc:
+            if issues is not None:
+                issues.append(f"H12 {res} {split} {arm} unavailable ({exc})")
+            continue
+        walls = [float(r["request_wall_ms"]) for r in grp]
+        denoises = [float(r["denoise_ms"]) for r in grp if r.get("denoise_ms") is not None]
+        sparse_ms = [float(r["sparse_step_ms"]) for r in grp if r.get("sparse_step_ms") is not None]
+        s1_ms = [float(r["stage1_steady_step_ms"]) for r in grp if r.get("stage1_steady_step_ms") is not None]
+        s2_ms = [float(r["stage2_steady_step_ms"]) for r in grp if r.get("stage2_steady_step_ms") is not None]
+        tile_fracs = [float(r["active_2x2_tile_frac"]) for r in grp if r.get("active_2x2_tile_frac") is not None]
+        gate_vals = [bool(r["pooled_bg_gate_passed"]) for r in grp if r.get("pooled_bg_gate_passed") is not None]
+        act_steps = [float(r["pooled_bg_active_steps"]) for r in grp if r.get("pooled_bg_active_steps") is not None]
+        fb_steps = [float(r["pooled_bg_fallback_steps"]) for r in grp if r.get("pooled_bg_fallback_steps") is not None]
+        s2_steps = [float(r["pooled_bg_stage2_full_kv_steps"]) for r in grp if r.get("pooled_bg_stage2_full_kv_steps") is not None]
+        allocs = [float(r["peak_allocated_bytes"]) for r in grp if r.get("peak_allocated_bytes") is not None]
+        resvs = [float(r["peak_reserved_bytes"]) for r in grp if r.get("peak_reserved_bytes") is not None]
+        pairs = [
+            (dense_map[("flux", res, str(r.get("case_tag") or r.get("source_id") or ""))], r)
+            for r in grp
+            if ("flux", res, str(r.get("case_tag") or r.get("source_id") or "")) in dense_map
+        ]
+        if arm == "dense":
+            speedup = 1.0
+        elif pairs:
+            try:
+                same_device([d for d, _ in pairs], expected=gpu_uuid)
+            except (ValueError, KeyError) as exc:
+                if issues is not None:
+                    issues.append(f"H12 {res} {split} {arm} unavailable ({exc})")
+                speedup = None
+            else:
+                speedup = mean(float(d["request_wall_ms"]) for d, _ in pairs) / mean(
+                    float(c["request_wall_ms"]) for _, c in pairs
+                )
+        else:
+            speedup = None
+        requests_summary.append({
+            "resolution": res,
+            "split": split,
+            "arm": arm,
+            "n": len(grp),
+            "gpu_uuid": gpu_uuid,
+            "kernel_opt_mode": str(grp[0].get("kernel_opt_mode") or "off"),
+            "tile_align_k": bool(grp[0].get("tile_align_k", False)),
+            "mean_wall_ms": _mean_or_none(walls),
+            "median_wall_ms": _median_or_none(walls),
+            "median_denoise_ms": _median_or_none(denoises),
+            "median_sparse_step_ms": _median_or_none(sparse_ms),
+            "stage1_steady_step_ms": _mean_or_none(s1_ms),
+            "stage2_steady_step_ms": _mean_or_none(s2_ms),
+            "speedup_vs_dense": speedup,
+            "gate_pass_rate": (sum(1 for g in gate_vals if g) / len(gate_vals)) if gate_vals else None,
+            "mean_active_2x2_tile_frac": _mean_or_none(tile_fracs),
+            "pooled_bg_active_steps": _mean_or_none(act_steps),
+            "pooled_bg_fallback_steps": _mean_or_none(fb_steps),
+            "pooled_bg_stage2_full_kv_steps": _mean_or_none(s2_steps),
+            "peak_allocated_gib": (max(allocs) / (1024.0 ** 3)) if allocs else None,
+            "peak_reserved_gib": (max(resvs) / (1024.0 ** 3)) if resvs else None,
+        })
+
+    microbench_rows: list[dict[str, Any]] = []
+    fused_qk_rows: list[dict[str, Any]] = []
+    prep_rows: list[dict[str, Any]] = []
+    for _shard, payload in sorted((merged.get("h12_artifacts") or {}).items()):
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("morphologies"):
+            microbench_rows.extend(payload["morphologies"])
+        if payload.get("fused_qk_op_bench"):
+            fused_qk_rows.extend(payload["fused_qk_op_bench"])
+        if payload.get("prep_bench"):
+            prep_rows.extend(payload["prep_bench"])
+    return {
+        "requests": requests_summary,
+        "microbench": microbench_rows,
+        "fused_qk_op_bench": fused_qk_rows,
+        "prep_bench": prep_rows,
+    }
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     """Render unified H20 tables report as structured Markdown."""
     lines = [
@@ -658,6 +764,94 @@ def render_markdown(report: dict[str, Any]) -> str:
     ]
     lines.append(_md_table(["Split", "Arm", "N", "MedWall(ms)", "MedSparse(ms)", "D/S/R", "MedSpeedup"], d2s_rows))
 
+    h12 = report.get("h12_spatial") or {}
+    if h12.get("requests") or h12.get("microbench") or h12.get("fused_qk_op_bench") or h12.get("prep_bench"):
+        lines.append("\n## 6. H12 FLUX Spatial Kernels & Structural-to-System Coupling\n")
+        if h12.get("requests"):
+            lines.append("### 6.1 H12 End-to-End FLUX Requests\n")
+            lines.append(_md_table(
+                ["Res", "Split", "Arm", "N", "Mode", "AlignK", "MeanWall(ms)", "MedDenoise(ms)",
+                 "MedSparse(ms)", "Stage1(ms)", "Stage2(ms)", "Speedup", "GatePass", "TileFrac", "Alloc(GiB)"],
+                [
+                    [
+                        str(r["resolution"]), r["split"], r["arm"], str(r["n"]), r["kernel_opt_mode"],
+                        "Y" if r["tile_align_k"] else "N",
+                        _fmt(r["mean_wall_ms"], 1), _fmt(r["median_denoise_ms"], 1),
+                        _fmt(r["median_sparse_step_ms"], 2), _fmt(r["stage1_steady_step_ms"], 2),
+                        _fmt(r["stage2_steady_step_ms"], 2), _fmt(r["speedup_vs_dense"], 2, "x"),
+                        _fmt(100.0 * r["gate_pass_rate"] if r["gate_pass_rate"] is not None else None, 1, "%"),
+                        _fmt(r["mean_active_2x2_tile_frac"], 3), _fmt(r["peak_allocated_gib"], 2),
+                    ]
+                    for r in h12["requests"]
+                ],
+            ))
+        if h12.get("microbench"):
+            lines.append("### 6.2 H12 57-Layer SM90 Spatial Microbenchmark\n")
+            lines.append(_md_table(
+                ["Res", "Layout", "Morphology", "TileFrac", "Flip", "Gate", "SDPA(ms)", "cuDNN(ms)", "TritonFA(ms)",
+                 "Reg1(ms)", "Reg2(ms)", "Repack(ms)", "GatedEff(ms)", "vsSDPA", "vsCuDNN", "vsTriFA"],
+                [
+                    [
+                        str(m.get("resolution", "-")), str(m.get("layout", "-")), str(m.get("morphology", "-")),
+                        _fmt(m.get("active_2x2_tile_frac"), 3),
+                        _fmt(m.get("bg_flip_rate"), 3),
+                        "PASS" if m.get("gate_passed") else "FALLBACK",
+                        _fmt(m.get("base_full_sdpa_ms"), 2), _fmt(m.get("base_full_cudnn_ms"), 2),
+                        _fmt(m.get("triton_full_fa_ms"), 2),
+                        _fmt(m.get("regime1_fused_qk_ms"), 2), _fmt(m.get("regime2_pooled_bg_ms"), 2),
+                        _fmt(m.get("repack_every_step_ms"), 2),
+                        _fmt(m.get("gated_effective_step_ms"), 2),
+                        _fmt(m.get("speedup_vs_sdpa"), 2, "x"),
+                        _fmt(m.get("speedup_vs_cudnn_sdpa"), 2, "x"),
+                        _fmt(m.get("speedup_vs_triton_fa"), 2, "x"),
+                    ]
+                    for m in h12["microbench"]
+                ],
+            ))
+        if h12.get("fused_qk_op_bench"):
+            lines.append("### 6.3 H12 57-Layer Standalone Fused QK+RoPE+KV Microbenchmark\n")
+            lines.append(_md_table(
+                ["Res", "Layout", "K", "UnfusedOp(ms)", "FusedOp(ms)", "OpSpeedup",
+                 "Act+cuDNN(ms)", "Fused+cuDNN(ms)", "vsAct(cuDNN)", "Act+Flash(ms)", "Fused+Flash(ms)"],
+                [
+                    [
+                        str(r.get("resolution", "-")),
+                        str(r.get("layout", "-")),
+                        str(r.get("k_aligned", "-")),
+                        _fmt(r.get("unfused_qk_op_ms"), 2),
+                        _fmt(r.get("fused_qk_op_ms"), 2),
+                        _fmt(r.get("fused_qk_op_speedup"), 2, "x"),
+                        _fmt(r.get("act_full_cudnn_ms"), 2),
+                        _fmt(r.get("regime1_fused_cudnn_ms"), 2),
+                        _fmt(r.get("combined_speedup_cudnn"), 2, "x"),
+                        _fmt(r.get("act_full_sdpa_ms"), 2),
+                        _fmt(r.get("regime1_fused_qk_ms"), 2),
+                    ]
+                    for r in h12["fused_qk_op_bench"]
+                ],
+            ))
+        if h12.get("prep_bench"):
+            lines.append("### 6.4 H12 57-Layer Shared Plan vs Per-Layer Prep Microbenchmark\n")
+            lines.append(_md_table(
+                ["Res", "K", "Shared1xCG(ms)", "PerLayer57x1GS_CG(ms)", "Speedup1GS",
+                 "PerLayer57x2GS_CG(ms)", "Speedup2GS", "SharedEager(ms)", "PerLayer2GSEager(ms)", "SpeedupEager"],
+                [
+                    [
+                        str(p.get("resolution", "-")),
+                        str(p.get("k_tok", "-")),
+                        _fmt(p.get("shared_1x_cg_ms"), 3),
+                        _fmt(p.get("per_layer_57x_1gs_cg_ms"), 3),
+                        _fmt(p.get("speedup_1gs_cg"), 2, "x"),
+                        _fmt(p.get("per_layer_57x_2gs_cg_ms"), 3),
+                        _fmt(p.get("speedup_2gs_cg"), 2, "x"),
+                        _fmt(p.get("shared_1x_eager_ms"), 3),
+                        _fmt(p.get("per_layer_57x_2gs_eager_transfer_ms"), 3),
+                        _fmt(p.get("speedup_2gs_eager_transfer"), 2, "x"),
+                    ]
+                    for p in h12["prep_bench"]
+                ],
+            ))
+
     if report["unavailable"]:
         lines.append("## Unavailable estimates\n")
         lines.extend("- " + issue for issue in report["unavailable"])
@@ -689,6 +883,7 @@ def build_unified_report(
         "h4_expanded": compute_expanded_h4_prediction(merged, issues),
         "selection_regret": compute_selection_regret(merged, issues),
         "d1_d2": compute_d1_d2_tables(merged),
+        "h12_spatial": compute_h12_spatial_tables(merged, issues),
     }
 
 

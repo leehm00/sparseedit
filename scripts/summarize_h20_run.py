@@ -1846,6 +1846,208 @@ def _summarize_h11(run_dir, *, enable_psnr):
     return {"requests": requests, "shards": shards}, "\n\n".join(lines)
 
 
+def _summarize_h12(
+    run_dir: Path,
+    ref_h2_rows: list[dict],
+    *,
+    enable_psnr: bool,
+) -> tuple[dict, str]:
+    rows = _load_stage_rows(run_dir, "H12")
+    shard_summaries = _find_json_files(run_dir, "H12", "summary.json")
+    if not rows and not shard_summaries:
+        return {}, ""
+
+    lines = ["## 12. H12 FLUX Spatial Kernels & Structural-to-System Coupling", ""]
+    out_data: dict[str, Any] = {
+        "shards": {},
+        "spatial_coupling": [],
+        "microbench": [],
+        "fused_qk_op_bench": [],
+        "prep_bench": [],
+    }
+
+    if rows:
+        exact_ref, fb_ref = _build_dense_lookups(rows + ref_h2_rows, ref_arms=("dense",))
+        requests = _summarize_request_groups(
+            rows, ref_lookup_exact=exact_ref, ref_lookup_fallback=fb_ref, enable_psnr=enable_psnr
+        )
+        out_data["requests"] = requests
+        lines.append("### 12.1 H12 E2E Request Summary\n" + _render_request_table(rows, requests, ref_label="dense"))
+
+        grouped: dict[tuple[int, str, str], list[dict]] = defaultdict(list)
+        for row in rows:
+            grouped[(int(row.get("resolution") or 0), str(row.get("split") or ""), str(row.get("arm") or ""))].append(row)
+
+        spatial_rows: list[list[str]] = []
+        for (res, split, arm), grp in sorted(grouped.items()):
+            s1_vals = [float(r["stage1_steady_step_ms"]) for r in grp if r.get("stage1_steady_step_ms") is not None]
+            s2_vals = [float(r["stage2_steady_step_ms"]) for r in grp if r.get("stage2_steady_step_ms") is not None]
+            sp_vals = [float(r["sparse_step_ms"]) for r in grp if r.get("sparse_step_ms") is not None]
+            dn_vals = [float(r["denoise_ms"]) for r in grp if r.get("denoise_ms") is not None]
+            wl_vals = [float(r.get("wall_ms") or r.get("request_wall_ms")) for r in grp]
+            tile_vals = [float(r["active_2x2_tile_frac"]) for r in grp if r.get("active_2x2_tile_frac") is not None]
+            gate_vals = [bool(r["pooled_bg_gate_passed"]) for r in grp if r.get("pooled_bg_gate_passed") is not None]
+            act_steps = [int(r["pooled_bg_active_steps"]) for r in grp if r.get("pooled_bg_active_steps") is not None]
+            fb_steps = [int(r["pooled_bg_fallback_steps"]) for r in grp if r.get("pooled_bg_fallback_steps") is not None]
+            s2_steps = [int(r["pooled_bg_stage2_full_kv_steps"]) for r in grp if r.get("pooled_bg_stage2_full_kv_steps") is not None]
+            nkvs = [int(r["pooled_bg_n_kv_eff"]) for r in grp if r.get("pooled_bg_n_kv_eff") is not None]
+            allocs = [int(r["peak_allocated_bytes"]) for r in grp if r.get("peak_allocated_bytes") is not None]
+            resvs = [int(r["peak_reserved_bytes"]) for r in grp if r.get("peak_reserved_bytes") is not None]
+            backends = sorted({str(b) for r in grp for b in (r.get("actual_backends") or ())})
+            residency_ok = all(bool(r.get("encoder_residency_ok", True)) for r in grp)
+            mode = str(grp[0].get("kernel_opt_mode") or "off")
+            tile_align = bool(grp[0].get("tile_align_k", False))
+
+            out_data["spatial_coupling"].append({
+                "resolution": res,
+                "split": split,
+                "arm": arm,
+                "n": len(grp),
+                "kernel_opt_mode": mode,
+                "tile_align_k": tile_align,
+                "gate_pass_count": sum(1 for g in gate_vals if g),
+                "gate_total_count": len(gate_vals),
+                "mean_active_2x2_tile_frac": mean(tile_vals) if tile_vals else None,
+                "mean_pooled_bg_active_steps": mean(act_steps) if act_steps else None,
+                "mean_pooled_bg_fallback_steps": mean(fb_steps) if fb_steps else None,
+                "mean_pooled_bg_stage2_full_kv_steps": mean(s2_steps) if s2_steps else None,
+                "pooled_bg_n_kv_eff": nkvs[0] if nkvs else None,
+                "mean_stage1_steady_step_ms": mean(s1_vals) if s1_vals else None,
+                "mean_stage2_steady_step_ms": mean(s2_vals) if s2_vals else None,
+                "mean_sparse_step_ms": mean(sp_vals) if sp_vals else None,
+                "mean_denoise_ms": mean(dn_vals) if dn_vals else None,
+                "mean_wall_ms": mean(wl_vals) if wl_vals else None,
+                "peak_allocated_bytes_max": max(allocs) if allocs else None,
+                "peak_reserved_bytes_max": max(resvs) if resvs else None,
+                "actual_backends": backends,
+                "encoder_residency_all_ok": residency_ok,
+            })
+            gate_str = f"{sum(1 for g in gate_vals if g)}/{len(gate_vals)}" if gate_vals else "-"
+            spatial_rows.append([
+                str(res), split, arm, str(len(grp)), mode,
+                "Y" if tile_align else "N",
+                gate_str,
+                _fmt_num(mean(tile_vals) if tile_vals else None, 3),
+                f"{_fmt_num(mean(act_steps) if act_steps else None, 1)}/{_fmt_num(mean(fb_steps) if fb_steps else None, 1)}/{_fmt_num(mean(s2_steps) if s2_steps else None, 1)}",
+                str(nkvs[0]) if nkvs else "-",
+                _fmt_num(mean(s1_vals) if s1_vals else None, 2),
+                _fmt_num(mean(s2_vals) if s2_vals else None, 2),
+                _fmt_num(mean(sp_vals) if sp_vals else None, 2),
+                _fmt_num(mean(dn_vals) if dn_vals else None, 1),
+                _fmt_num(mean(wl_vals) if wl_vals else None, 1),
+                _fmt_gib(max(allocs) if allocs else None),
+                "Y" if residency_ok else "N",
+                ",".join(backends) or "-",
+            ])
+        lines.append("### 12.2 H12 Spatial Coupling & Gate Telemetry\n" + _md_table(
+            ["res", "split", "arm", "n", "mode", "align", "gate", "tile_frac", "pool/fb/s2",
+             "n_kv_eff", "s1_ms", "s2_ms", "sparse_ms", "denoise_ms", "wall_ms", "alloc_GiB", "enc_ok", "backends"],
+            spatial_rows,
+        ))
+
+    for shard_name, data in shard_summaries:
+        out_data["shards"][shard_name] = data
+        if data.get("kind") == "flux_spatial_microbench" or shard_name == "flux-spatial-microbench":
+            morphs = data.get("morphologies") or []
+            if morphs:
+                out_data["microbench"].extend(morphs)
+                mb_rows = [
+                    [
+                        str(m.get("resolution", "-")),
+                        str(m.get("layout", "-")),
+                        str(m.get("morphology", "-")),
+                        _fmt_num(m.get("active_2x2_tile_frac"), 3),
+                        _fmt_num(m.get("bg_flip_rate"), 3),
+                        "PASS" if m.get("gate_passed") else "FALLBACK",
+                        _fmt_num(m.get("base_full_sdpa_ms"), 2),
+                        _fmt_num(m.get("base_full_cudnn_ms"), 2),
+                        _fmt_num(m.get("triton_full_fa_ms"), 2),
+                        _fmt_num(m.get("regime1_fused_qk_ms"), 2),
+                        _fmt_num(m.get("regime2_pooled_bg_ms"), 2),
+                        _fmt_num(m.get("repack_every_step_ms"), 2),
+                        _fmt_num(m.get("gated_effective_step_ms"), 2),
+                        _fmt_num(m.get("speedup_vs_sdpa"), 2) + "x" if m.get("speedup_vs_sdpa") else "-",
+                        _fmt_num(m.get("speedup_vs_cudnn_sdpa"), 2) + "x" if m.get("speedup_vs_cudnn_sdpa") else "-",
+                        _fmt_num(m.get("speedup_vs_triton_fa"), 2) + "x" if m.get("speedup_vs_triton_fa") else "-",
+                        "Y" if m.get("ptr_stable") else "N",
+                        _fmt_num(m.get("parity_cos_sim"), 5),
+                    ]
+                    for m in morphs
+                ]
+                lines.append(
+                    f"### 12.3 H12 57-Layer SM90 Spatial Microbenchmark (`{shard_name}`)\n"
+                    + _md_table(
+                        ["res", "layout", "morphology", "tile_frac", "flip", "gate", "sdpa_ms", "cudnn_ms", "triton_fa_ms",
+                         "reg1_ms", "reg2_ms", "repack_ms", "gated_ms", "vs_sdpa", "vs_cudnn", "vs_triton_fa", "ptr_ok", "cos_sim"],
+                        mb_rows,
+                    )
+                )
+            fused_rows = data.get("fused_qk_op_bench") or []
+            if fused_rows:
+                out_data["fused_qk_op_bench"].extend(fused_rows)
+                fq_table = [
+                    [
+                        str(r.get("resolution", "-")),
+                        str(r.get("layout", "-")),
+                        str(r.get("k_aligned", "-")),
+                        _fmt_num(r.get("unfused_qk_op_ms"), 2),
+                        _fmt_num(r.get("fused_qk_op_ms"), 2),
+                        (_fmt_num(r.get("fused_qk_op_speedup"), 2) + "x")
+                        if r.get("fused_qk_op_speedup") is not None
+                        else "-",
+                        _fmt_num(r.get("act_full_cudnn_ms"), 2),
+                        _fmt_num(r.get("regime1_fused_cudnn_ms"), 2),
+                        (_fmt_num(r.get("combined_speedup_cudnn"), 2) + "x")
+                        if r.get("combined_speedup_cudnn") is not None
+                        else "-",
+                        _fmt_num(r.get("act_full_sdpa_ms"), 2),
+                        _fmt_num(r.get("regime1_fused_qk_ms"), 2),
+                    ]
+                    for r in fused_rows
+                ]
+                lines.append(
+                    "### 12.4 H12 57-Layer Standalone Fused QK+RoPE+KV & Hopper cuDNN Microbenchmark\n"
+                    + _md_table(
+                        ["res", "layout", "k_aligned", "unfused_op_ms", "fused_op_ms", "op_speedup",
+                         "act_cudnn_ms", "fused_cudnn_ms", "vs_act_cudnn", "act_flash_ms", "fused_flash_ms"],
+                        fq_table,
+                    )
+                )
+            prep_rows = data.get("prep_bench") or []
+            if prep_rows:
+                out_data["prep_bench"].extend(prep_rows)
+                pr_table = [
+                    [
+                        str(p.get("resolution", "-")),
+                        str(p.get("k_tok", "-")),
+                        _fmt_num(p.get("shared_1x_cg_ms"), 3),
+                        _fmt_num(p.get("per_layer_57x_1gs_cg_ms"), 3),
+                        (_fmt_num(p.get("speedup_1gs_cg"), 2) + "x")
+                        if p.get("speedup_1gs_cg") is not None
+                        else "-",
+                        _fmt_num(p.get("per_layer_57x_2gs_cg_ms"), 3),
+                        (_fmt_num(p.get("speedup_2gs_cg"), 2) + "x")
+                        if p.get("speedup_2gs_cg") is not None
+                        else "-",
+                        _fmt_num(p.get("shared_1x_eager_ms"), 3),
+                        _fmt_num(p.get("per_layer_57x_2gs_eager_transfer_ms"), 3),
+                        (_fmt_num(p.get("speedup_2gs_eager_transfer"), 2) + "x")
+                        if p.get("speedup_2gs_eager_transfer") is not None
+                        else "-",
+                    ]
+                    for p in prep_rows
+                ]
+                lines.append(
+                    "### 12.5 H12 57-Layer Shared Plan vs Per-Layer Prep Microbenchmark\n"
+                    + _md_table(
+                        ["res", "k_tok", "shared_1x_cg_ms", "perlayer_57x_1gs_cg_ms", "speedup_1gs",
+                         "perlayer_57x_2gs_cg_ms", "speedup_2gs", "shared_eager_ms", "perlayer_2gs_eager_ms", "speedup_eager"],
+                        pr_table,
+                    )
+                )
+    return out_data, "\n".join(lines) + "\n"
+
+
 def summarize_run(
     run_dir: Path,
     *,
@@ -1922,6 +2124,7 @@ def summarize_run(
     )
 
     h11_data, h11_md = _summarize_h11(run_dir, enable_psnr=enable_psnr)
+    h12_data, h12_md = _summarize_h12(run_dir, h2_rows_cache + ref_h2, enable_psnr=enable_psnr)
 
     # Also emit per-task-type stratification for H1/H2/H3 online_heldout if present in main run
     main_strat_entries = []
@@ -1933,7 +2136,7 @@ def summarize_run(
     main_strat_md = ""
     if main_strat_entries:
         main_strat_data, main_strat_table = _summarize_task_stratification(main_strat_entries, enable_psnr=enable_psnr)
-        strat_sec_num = 12 if h11_md else 11 if h10_md else (10 if h9_md else 9)
+        strat_sec_num = 13 if h12_md else 12 if h11_md else 11 if h10_md else (10 if h9_md else 9)
         main_strat_md = f"## {strat_sec_num}. Per-Task-Type Stratified Held-Out Summary (GEdit-Bench 11 Categories)\n\n" + main_strat_table
 
     sections = [
@@ -1955,6 +2158,8 @@ def summarize_run(
         sections.append(h10_md)
     if h11_md:
         sections.append(h11_md)
+    if h12_md:
+        sections.append(h12_md)
     if main_strat_md:
         sections.append(main_strat_md)
 
@@ -1974,6 +2179,7 @@ def summarize_run(
         "H9": h9_data,
         "H10": h10_data,
         "H11": h11_data,
+        "H12": h12_data,
         "task_stratification": main_strat_data,
     }
     return md, payload
